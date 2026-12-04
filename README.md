@@ -122,7 +122,7 @@
 | Plan-then-Execute + Replan | `planner` / `progress` / `replan` 节点、`core/recovery.py` | 复杂任务拆步；失败按类型决定重试、改参数还是换计划 |
 | Tool RAG（动态工具绑定） | `capability/router.py`、`registry.py` | 工具多时不一次性塞满上下文，只绑定本轮匹配到的能力 |
 | Human-in-the-Loop 审批 | `core/permission_broker.py`、`core/approval.py` | 副作用操作执行前暂停；一次性 `action_id` 防止重复执行 |
-| Guardrails 三层防线 | `core/policy.py`、`capability/gateway.py`、`core/tools/sandbox_tools.py` | 风险分级 → Schema/契约校验 → 沙盒执行，模型输出不作为授权依据 |
+| Guardrails 三层防线 | `core/policy.py`、`capability/gateway.py`、`core/tools/sandbox_tools.py` | 风险分级 → Schema/契约校验 → 会话工位执行检查，模型输出不作为授权依据 |
 | 上下文工程 | `capability/context_compiler.py`、`core/context.py` | Token 预算内编译记忆/技能/历史，按完整回合裁剪，保护消息协议 |
 | 主从 Agent 编排 | `core/subagents.py` | 上下文隔离、权限只能收窄、批内并行、审批可恢复 |
 | 持久化执行 | `AsyncSqliteSaver`、`PermissionBroker`、`MemoryWorker` | 进程中断后可续跑；不确定结果不自动重放 |
@@ -343,11 +343,13 @@ LLM Tool Call
 
 ### **4. 文件与命令执行**
 
-文件和 Shell 操作集中在工作空间 `workspace/office` 内。Shell 使用命令白名单、参数数组、`shell=False`、路径检查，并设置超时、输出上限和进程树终止。
+文件工具和命令执行根据受信任的会话标识选择 `workspace/sessions/<会话目录>/office`；兼容会话使用 `workspace/office`。命令使用白名单、参数数组、`shell=False` 和路径检查，并设置超时、合并输出上限、取消信号及进程清理。
 
-以下输入会被拒绝：URL、绝对路径、UNC 路径、`..` 路径穿越、重定向、命令链、环境变量展开和解释器内联代码。
+外部命令拒绝 URL、绝对路径、UNC 路径、`..` 路径穿越、Shell 运算符、环境变量展开和解释器内联代码。内置的文件命令由应用直接解释，支持受限的命令链、管道和重定向；外部程序不参与这些组合。
 
-文件覆盖采用规范化路径的进程内锁、临时文件、`fsync` 和 `os.replace`；审批等待期间如果目标文件的存在状态、大小或修改时间发生变化，系统会拒绝覆盖。这些是应用层执行约束。
+文件覆盖采用规范化路径的进程内锁、临时文件、`fsync` 和 `os.replace`；审批等待期间如果目标文件的存在状态、大小或修改时间发生变化，系统会拒绝覆盖。Skill 执行使用所选包的临时副本，产物写入所属会话目录。
+
+这些机制属于应用层约束：外部程序以宿主机当前用户身份运行，仅适用于可信脚本，不提供操作系统级的文件或网络隔离。
 
 ### **5. 状态恢复、记忆与上下文裁剪**
 
@@ -465,7 +467,7 @@ FluxAgent 可以读取符合 `SKILL.md` 约定的 OpenClaw 和 Claude Code 风�
 - 技能目录结构；
 - `SKILL.md` 元数据和说明格式；
 - `help / run` 调用参数；
-- 技能命令在 `office` 工作区内的受控执行。
+- 技能命令以所属会话的 `office` 为工作目录执行。
 
 第三方技能是否能直接运行，还取决于其脚本、依赖和命令是否符合当前安全规则。
 
@@ -533,7 +535,7 @@ Monitor 实时查看：
 
 278 个通用 Agent trial 与 40 个长期记忆 trial 是不同评测批次；前者验证 Agent 执行链和安全边界，后者验证记忆提案更新。真实模型评测与确定性回归分别统计，不把有限样本的通过率推广为所有任务的成功率。公开仓库保留功能回归测试，个人学习材料和原始运行日志留在本地。
 
-2026-12-05 的公开回归（使用 `flux` 环境，执行 `python -m pytest tests -q --ignore=tests/eval --ignore=tests/test_subagent_parallel_benchmark.py`）为 `586 passed, 6 skipped, 113 subtests passed`。曾对冷启动敏感的三个毫秒级 TTL 计时用例（`test_permission_broker` ×2、`test_memory_events` ×1）已把窗口放宽到 1s 量级。本地评测目录与本地并行基准不作为公开仓库的测试入口；Windows Sandbox 的实机隔离验收需在具备对应环境并显式启用后另行执行。
+2026-12-05 的公开回归使用 `flux` 环境，执行 `python -m pytest tests -q --ignore=tests/eval --ignore=tests/test_subagent_parallel_benchmark.py`，结果为 `542 passed, 6 skipped, 113 subtests passed`。命令执行测试覆盖真实本地进程的工作目录、退出码、输出限制、超时、取消，以及会话文件归属和 Skill 临时副本的清理。本地评测目录与本地并行基准单独运行。
 
 ## 📂 仓库结构
 

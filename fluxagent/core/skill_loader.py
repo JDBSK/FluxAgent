@@ -385,14 +385,13 @@ class LazySkillLoader:
                         f" 可用脚本：{', '.join(scripts)}",
                     )
 
-            # Pass only this registered package to the isolated runner.  Its
-            # contents are snapshotted into the task input; the shared skills
-            # root is never mounted or copied into a Session's office here.
+            # Execute a temporary copy of this registered package, with the
+            # Session office as cwd. Shared installation files stay separate.
             shell_config = config_for_workspace(config, session)
             shell_config["configurable"] = {
                 **shell_config["configurable"],
-                "sandbox_skill_source": os.path.dirname(path),
-                "sandbox_skill_mount": f"skills/{skill_info['folder']}",
+                "execution_skill_source": os.path.dirname(path),
+                "execution_skill_mount": f"skills/{skill_info['folder']}",
             }
             return execute_office_shell.invoke({"command": actual_cmd}, config=shell_config)
 
@@ -403,7 +402,7 @@ class LazySkillLoader:
             cancel = threading.Event()
             run_config = dict(config or {})
             run_config["configurable"] = {
-                **run_config.get("configurable", {}), "sandbox_cancel_event": cancel,
+                **run_config.get("configurable", {}), "command_cancel_event": cancel,
             }
             worker = asyncio.create_task(asyncio.to_thread(
                 lazy_runner, mode, command, help_token, config=run_config,

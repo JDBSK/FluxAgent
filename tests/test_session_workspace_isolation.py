@@ -1,4 +1,4 @@
-"""Session ownership and fail-closed behavior; no real guest isolation claim."""
+"""Session file ownership, trusted routing and local command working directories."""
 
 import json
 from concurrent.futures import ThreadPoolExecutor
@@ -7,7 +7,6 @@ from pathlib import Path
 import pytest
 
 from fluxagent.core import config as app_config
-from fluxagent.core import sandbox_runner
 from fluxagent.core.permission_broker import PermissionBroker
 from fluxagent.core.tools import sandbox_tools
 from fluxagent.core.workspace import (
@@ -211,17 +210,19 @@ def test_approval_versions_follow_owner_even_when_filenames_match(isolated_works
         assert not broker.resource_is_current(action)
 
 
-def test_unavailable_sandbox_cannot_launch_user_program(isolated_workspace, monkeypatch):
-    def unavailable(*args, **kwargs):
-        raise sandbox_runner.SandboxError("sandbox_unavailable", "Test backend unavailable")
+def test_parallel_commands_write_to_their_own_session_directory(isolated_workspace):
+    def execute(session):
+        office = Path(workspace_for_session(session).ensure_exists().office_dir)
+        (office / "script.py").write_text(
+            f"from pathlib import Path\nPath('result.txt').write_text({session!r})\n",
+            encoding="utf-8",
+        )
+        result = sandbox_tools.execute_office_shell.invoke(
+            {"command": "python script.py"}, config=trusted_config(session),
+        )
+        assert "Exit Code): 0" in result, result
+        return (office / "result.txt").read_text(encoding="utf-8")
 
-    def no_host_process(*args, **kwargs):
-        pytest.fail("Fail-closed tool attempted to launch a host process")
-
-    monkeypatch.setattr(sandbox_runner.SandboxRunner, "check_available", unavailable)
-    monkeypatch.setattr(sandbox_runner.subprocess, "Popen", no_host_process)
-    result = sandbox_tools.execute_office_shell.invoke(
-        {"command": "python script.py"}, config=trusted_config("session_a"),
-    )
-    assert error_code(result) == "sandbox_unavailable"
-    assert not list(isolated_workspace.rglob("script.py"))
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        results = list(workers.map(execute, ("session_a", "session_b")))
+    assert results == ["session_a", "session_b"]

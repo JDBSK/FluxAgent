@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
-"""Session file tools and fail-closed isolated script execution.
+"""Session file tools and approved local command execution.
+
+命令以主机当前用户身份运行；工作目录与参数校验是应用层约束，不是系统级隔离。
 
 文件系统边界通过词法和解析路径共同强制执行，以防止前缀冲突、符号链接和 Windows 连接逃逸 OFFICE_DIR。
 命令被解析为 argv 并使用 ``shell=False`` 执行；shell 语法、绝对路径、URL 和内联解释器代码在启动前被拒绝。
@@ -18,13 +20,17 @@ import platform
 import re
 import shlex
 import shutil
+import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import asyncio
 from contextvars import ContextVar
+from contextlib import contextmanager
 from functools import wraps
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Mapping
 
 from langchain_core.runnables import RunnableConfig
@@ -32,6 +38,7 @@ from langchain_core.runnables import RunnableConfig
 from .base import fluxagent_tool
 from ..config import OFFICE_DIR
 from ..workspace import SessionWorkspace, WorkspaceError, workspace_from_config
+from ..command_runner import CommandExecutionError, run_command
 
 
 _ACTIVE_WORKSPACE: ContextVar[SessionWorkspace | None] = ContextVar("office_workspace", default=None)
@@ -59,7 +66,7 @@ def _workspace_bound(function):
             return _tool_error("workspace_missing", str(exc))
         token = _ACTIVE_WORKSPACE.set(selected)
         configurable = (config or {}).get("configurable", {})
-        mount = configurable.get("sandbox_skill_mount") if configurable.get("sandbox_skill_source") else None
+        mount = configurable.get("execution_skill_mount") if configurable.get("execution_skill_source") else None
         skill_token = _ACTIVE_SKILL_MOUNT.set(mount if function.__name__ == "execute_office_shell" else None)
         try:
             return function(*args, config=config, **kwargs)
@@ -182,8 +189,8 @@ def _safe_argument_path(value: str) -> bool:
         if (len(mount_parts) == 2 and mount_parts[0] == "skills"
                 and mount_parts[1] not in {"", ".", ".."}
                 and [part.casefold() for part in parts[:2]] == [part.casefold() for part in mount_parts]):
-            # This path names the one trusted Skill snapshot inside the guest,
-            # not a host file available to builtins or ordinary file tools.
+            # Only the trusted Skill executor can resolve this package alias.
+            # Builtins and ordinary file tools still use Session path checks.
             return True
     # 单文件名也可能是指向工位外的链接，不能只检查带分隔符的参数。
     try:
@@ -227,7 +234,7 @@ def _parse_command(command: str) -> list[str]:
     if executable in {"echo", "dir", "ls"}:
         args[0] = f"__fluxagent_builtin_{executable}__"
         return args
-    # Runtime lookup belongs to the isolated backend, never the host PATH.
+    # Resolve executable aliases only after validation, at the execution boundary.
     args[0] = executable
     return args
 
@@ -515,26 +522,77 @@ def _run_compound(commands: list[_CompoundCommand]) -> tuple[int, str, str]:
     return last_rc, final_stdout, "\n".join(stderr_parts)
 
 
-def _run_command(args: list[str], config: RunnableConfig = None) -> tuple[int, str, str]:
-    """External programs run exclusively through the isolated backend."""
-    from ..sandbox_runner import SandboxRunner
+@contextmanager
+def _skill_arguments(args: list[str], configurable: Mapping[str, Any]):
+    """Copy the selected registered package; keep shared installation files intact."""
+    source = configurable.get("execution_skill_source")
+    mount = configurable.get("execution_skill_mount")
+    if not source and not mount:
+        yield args
+        return
+    if not isinstance(source, str) or not isinstance(mount, str):
+        raise PermissionError("Skill execution requires a trusted source and package alias.")
+    parts = mount.replace("\\", "/").split("/")
+    if len(parts) != 2 or parts[0] != "skills" or parts[1] in {"", ".", ".."}:
+        raise PermissionError("Invalid Skill package alias.")
+    root = Path(source).absolute()
+    for path in (root, *root.parents):
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise PermissionError("Skill package paths cannot contain links or reparse points.")
+    count = total = 0
+    for directory, folders, files in os.walk(root, followlinks=False):
+        for name in (*folders, *files):
+            path = Path(directory) / name
+            info = path.lstat()
+            count += 1
+            if (stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400
+                    or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode))):
+                raise PermissionError("Skill packages must contain ordinary files and directories.")
+            if stat.S_ISREG(info.st_mode):
+                total += info.st_size
+            if count > MAX_DIRECTORY_ENTRIES or total > 16 * MAX_WRITE_BYTES:
+                raise PermissionError("Skill package exceeds the execution copy limit.")
+    with tempfile.TemporaryDirectory(prefix="fluxagent-skill-") as temporary:
+        destination = Path(temporary) / "package"
+        shutil.copytree(root, destination)
 
+        def replace(value: str) -> str:
+            option, separator, tail = value.partition("=") if value.startswith("-") else ("", "", value)
+            normalized = tail.replace("\\", "/")
+            if normalized.casefold() == mount.casefold():
+                tail = str(destination)
+            elif normalized.casefold().startswith(mount.casefold() + "/"):
+                relative = normalized[len(mount) + 1:]
+                if ".." in relative.split("/"):
+                    raise PermissionError("Skill path escapes its package.")
+                tail = str(destination.joinpath(*relative.split("/")))
+            return option + separator + tail
+
+        yield [args[0], *(replace(arg) for arg in args[1:])]
+
+
+def _run_command(args: list[str], config: RunnableConfig = None) -> tuple[int, str, str]:
+    """Run an approved local program in the owning Session's directory."""
     selected = _workspace().ensure_exists()
-    runner = SandboxRunner()
     configurable = (config or {}).get("configurable", {})
-    result = runner.run(
-        args, office_dir=selected.office_dir,
-        timeout_seconds=SHELL_TIMEOUT_SECONDS,
-        cancel_event=configurable.get("sandbox_cancel_event"),
-        skill_source=configurable.get("sandbox_skill_source"),
-        skill_mount=configurable.get("sandbox_skill_mount"),
-    )
-    try:
-        if result.returncode == 0:
-            runner.import_outputs(result, office_dir=selected.office_dir)
-        return result.returncode, result.stdout, result.stderr
-    finally:
-        runner.discard_outputs(result)
+    executable = args[0]
+    if executable.casefold() in {"python", "python.exe", "python3", "python3.exe"}:
+        resolved = sys.executable
+    else:
+        resolved = shutil.which(executable)
+    if not resolved:
+        raise FileNotFoundError(f"Executable is not installed: {executable}")
+    from .. import config as app_config
+    if _inside(os.path.normcase(os.path.realpath(app_config.WORKSPACE_DIR)),
+               os.path.normcase(os.path.realpath(resolved))):
+        raise PermissionError("Executable lookup cannot select a workspace file.")
+    with _skill_arguments([resolved, *args[1:]], configurable) as prepared:
+        return run_command(
+            prepared, cwd=selected.office_dir, timeout=SHELL_TIMEOUT_SECONDS,
+            max_output_bytes=MAX_SHELL_OUTPUT_BYTES,
+            cancel_event=configurable.get("command_cancel_event"),
+        )
 
 
 @fluxagent_tool
@@ -710,7 +768,6 @@ def _write_request_error(filepath: str, content: str, mode: str) -> str | None:
 @_workspace_bound
 def execute_office_shell(command: str, config: RunnableConfig = None) -> str:
     """运行一个允许的 argv 命令，但不使用命令行 shell."""
-    from ..sandbox_runner import SandboxError
     try:
         with _path_lock(_workspace().office_dir):
             plan = validate_office_shell(command)
@@ -738,10 +795,10 @@ def execute_office_shell(command: str, config: RunnableConfig = None) -> str:
         return _tool_error("command_not_found", str(exc))
     except ValueError as exc:
         return _tool_error("invalid_command", str(exc))
-    except SandboxError as exc:
+    except CommandExecutionError as exc:
         return _tool_error(exc.code, str(exc))
     except subprocess.TimeoutExpired:
-        return _tool_error("command_timeout", f"命令执行超过 {SHELL_TIMEOUT_SECONDS} 秒，已终止进程树。", retryable=True)
+        return _tool_error("command_timeout", f"命令执行超过 {SHELL_TIMEOUT_SECONDS} 秒，已请求终止进程及其子进程。", retryable=True)
     except OverflowError as exc:
         return _tool_error("output_limit", str(exc))
     except (OSError, subprocess.SubprocessError) as exc:
@@ -793,11 +850,11 @@ def preflight_tool_call(name: str, args: Mapping[str, Any] | None, config: Runna
 
 
 async def _aexecute_office_shell(command: str, config: RunnableConfig = None) -> str:
-    """Cancellation signals the worker and waits for isolated teardown."""
+    """Cancellation signals the worker and waits for local process cleanup."""
     cancel = threading.Event()
     run_config = dict(config or {})
     run_config["configurable"] = {
-        **run_config.get("configurable", {}), "sandbox_cancel_event": cancel,
+        **run_config.get("configurable", {}), "command_cancel_event": cancel,
     }
     worker = asyncio.create_task(asyncio.to_thread(
         execute_office_shell.func, command=command, config=run_config,

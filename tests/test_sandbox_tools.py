@@ -139,12 +139,14 @@ class TestSandboxShell(unittest.TestCase):
             )
         self.assertEqual(overflow["error"]["code"], "output_limit")
 
-    def test_process_launch_requires_isolated_backend(self):
-        from fluxagent.core.sandbox_runner import SandboxError, SandboxRunner
-        with patch.object(SandboxRunner, "check_available", side_effect=SandboxError("sandbox_unavailable", "missing")), patch.object(sandbox_tools.subprocess, "Popen") as popen:
-            with self.assertRaises(SandboxError):
-                sandbox_tools._run_command(["python", "script.py"])
-        popen.assert_not_called()
+    def test_process_launch_uses_the_owning_session_directory(self):
+        with tempfile.TemporaryDirectory() as tmp, office_context(tmp), patch.object(
+            sandbox_tools, "run_command", return_value=(0, "local", "")
+        ) as run:
+            result = sandbox_tools._run_command(["python", "script.py"])
+            self.assertEqual(result, (0, "local", ""))
+            self.assertEqual(os.path.realpath(run.call_args.kwargs["cwd"]), os.path.realpath(tmp))
+            self.assertEqual(run.call_args.args[0][0], sandbox_tools.sys.executable)
 
 
 class TestSandboxPreflight(unittest.TestCase):
