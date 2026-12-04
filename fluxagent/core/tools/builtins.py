@@ -12,6 +12,7 @@ import json
 import uuid
 import threading
 from typing import Optional
+from langchain_core.runnables import RunnableConfig
 from ..config import TASKS_FILE
 from ..installer import (
     InstallError,
@@ -20,7 +21,8 @@ from ..installer import (
     list_installed_mcp_servers as load_installed_mcp_servers,
 )
 from ..safe_calc import safe_calculate
-from ..task_storage import write_tasks_atomic
+from ..task_storage import scheduled_task_owner, write_tasks_atomic
+from ..workspace import WorkspaceError, session_id_from_config
 from .sandbox_tools import (
     list_office_files,
     read_office_file,
@@ -33,6 +35,12 @@ tasks_lock = threading.Lock()
 
 # 定时任务循环频率白名单；repeat_count 提供 repeat 才有意义
 _VALID_REPEATS = frozenset({"hourly", "daily", "weekly", "monthly"})
+
+
+def _task_owner_error(exc: WorkspaceError) -> str:
+    return json.dumps({"ok": False, "error": {
+        "code": "workspace_missing", "message": str(exc), "retryable": False,
+    }}, ensure_ascii=False)
 
 
 @fluxagent_tool
@@ -128,7 +136,8 @@ def install_mcp_server(
 
     安装器会根据项目清单识别 Node/Python，安装隔离依赖、执行必要构建并完成
     MCP 握手；只有验证成功才写入 index.json。第三方安装/构建脚本会在用户批准
-    本次 EXEC 操作后运行。重启 FluxAgent 后会发现并绑定该 Server 的工具。
+    本次 EXEC 操作后在宿主运行，属于受信管理操作，不经过普通脚本沙箱。
+    重启 FluxAgent 后会发现并绑定该 Server 的工具。
 
     Args:
         source_type: 'git' 或 'local'。
@@ -187,7 +196,10 @@ def list_installed_mcp_servers() -> str:
 
 
 @fluxagent_tool
-def schedule_task(target_time: str, description: str, repeat: Optional[str] = None, repeat_count: Optional[int] = None) -> str:
+def schedule_task(
+    target_time: str, description: str, repeat: Optional[str] = None,
+    repeat_count: Optional[int] = None, config: RunnableConfig = None,
+) -> str:
     """
     为一个未来的任务设定闹钟或提醒。
     参数 target_time 必须是严格的格式："YYYY-MM-DD HH:MM:SS"（请先调用 get_current_time 获取当前时间，并在其基础上推算）。
@@ -237,6 +249,11 @@ def schedule_task(target_time: str, description: str, repeat: Optional[str] = No
         if isinstance(repeat_count, bool) or not isinstance(repeat_count, int) or repeat_count < 1:
             return "设定失败：repeat_count 必须是大于等于 1 的整数。"
 
+    try:
+        owner = session_id_from_config(config)
+    except WorkspaceError as exc:
+        return _task_owner_error(exc)
+
     with tasks_lock:
         tasks = []
         if os.path.exists(TASKS_FILE):
@@ -252,6 +269,7 @@ def schedule_task(target_time: str, description: str, repeat: Optional[str] = No
             "id": str(uuid.uuid4())[:8],
             "target_time": target_time,
             "description": description,
+            "owner_session_id": owner,
             "repeat": repeat,
             "repeat_count": repeat_count
         }
@@ -269,11 +287,16 @@ def schedule_task(target_time: str, description: str, repeat: Optional[str] = No
 
 
 @fluxagent_tool
-def list_scheduled_tasks() -> str:
+def list_scheduled_tasks(config: RunnableConfig = None) -> str:
     """
-    查看当前所有待处理的定时任务列表。
+    查看当前会话待处理的定时任务列表。
     当用户询问“我都有哪些任务”、“查一下闹钟”、“刚才定了什么”时调用此工具。
     """
+    try:
+        owner = session_id_from_config(config)
+    except WorkspaceError as exc:
+        return _task_owner_error(exc)
+
     with tasks_lock:
         if not os.path.exists(TASKS_FILE):
             return "当前没有任何定时任务。"
@@ -284,6 +307,8 @@ def list_scheduled_tasks() -> str:
                 if not content:
                     return "任务列表为空。"
                 tasks = json.loads(content)
+
+            tasks = [t for t in tasks if scheduled_task_owner(t) == owner]
             
             if not tasks:
                 return "当前没有任何定时任务。"
@@ -299,7 +324,7 @@ def list_scheduled_tasks() -> str:
     
 
 @fluxagent_tool
-def delete_scheduled_task(task_id: str) -> str:
+def delete_scheduled_task(task_id: str, config: RunnableConfig = None) -> str:
     """
     根据任务 ID 取消或删除一个定时任务。
     
@@ -316,6 +341,11 @@ def delete_scheduled_task(task_id: str) -> str:
     严禁自作主张执行批量删除。
     """
 
+    try:
+        owner = session_id_from_config(config)
+    except WorkspaceError as exc:
+        return _task_owner_error(exc)
+
     with tasks_lock:
         if not os.path.exists(TASKS_FILE):
             return "删除失败：任务列表文件不存在。"
@@ -325,7 +355,7 @@ def delete_scheduled_task(task_id: str) -> str:
                 content = f.read().strip()
                 tasks = json.loads(content) if content else []
             
-            new_tasks = [t for t in tasks if t['id'] != task_id]
+            new_tasks = [t for t in tasks if t['id'] != task_id or scheduled_task_owner(t) != owner]
             
             if len(new_tasks) == len(tasks):
                 return f"删除失败：未找到 ID 为 {task_id} 的任务。"
@@ -338,7 +368,10 @@ def delete_scheduled_task(task_id: str) -> str:
     
 
 @fluxagent_tool
-def modify_scheduled_task(task_id: str, new_time: str = None, new_description: str = None) -> str:
+def modify_scheduled_task(
+    task_id: str, new_time: str = None, new_description: str = None,
+    config: RunnableConfig = None,
+) -> str:
     """
     修改现有定时任务的时间或内容。
     
@@ -354,6 +387,11 @@ def modify_scheduled_task(task_id: str, new_time: str = None, new_description: s
     必须在用户回复“全部”或者指定了具体编号后，你才能继续操作！修改任务并非小事,这是为了安全！！
     """
 
+    try:
+        owner = session_id_from_config(config)
+    except WorkspaceError as exc:
+        return _task_owner_error(exc)
+
     with tasks_lock:
         if not os.path.exists(TASKS_FILE):
             return "修改失败：任务列表为空。"
@@ -365,7 +403,7 @@ def modify_scheduled_task(task_id: str, new_time: str = None, new_description: s
             
             found = False
             for t in tasks:
-                if t['id'] == task_id:
+                if t['id'] == task_id and scheduled_task_owner(t) == owner:
                     if new_time:
                         parsed_new_time = datetime.strptime(new_time, "%Y-%m-%d %H:%M:%S")
                         now = datetime.now()
@@ -378,6 +416,7 @@ def modify_scheduled_task(task_id: str, new_time: str = None, new_description: s
                         t['target_time'] = new_time
                     if new_description:
                         t['description'] = new_description
+                    t["owner_session_id"] = owner
                     found = True
                     break
             

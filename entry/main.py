@@ -33,7 +33,7 @@ from fluxagent.core.approval import (
     describe_calls,
 )
 from fluxagent.core.config import DB_PATH
-from fluxagent.core.bus import task_queue, stop_workers
+from fluxagent.core.bus import QueuedTask, task_queue, task_run_config, stop_workers
 from fluxagent.core.heartbeat import pacemaker_loop
 from fluxagent.core.context import render_plan
 from fluxagent.core.permission_broker import PermissionBroker
@@ -384,15 +384,17 @@ async def async_main():
             """消费任务队列并驱动 Agent、工具调用及审批流程。"""
             # 这个协程负责从消息总线 task_queue 取出用户输入或心跳触发的任务，调用 app.astream() 执行图，并处理审批闸门
             while True:
-                user_input = await task_queue.get()
+                queued_message = await task_queue.get()
+                scheduled = isinstance(queued_message, QueuedTask)
+                user_input = queued_message.content if scheduled else queued_message
                 resume_only = user_input is _RESUME_SENTINEL
                 raw_in = "" if resume_only else (user_input or "").strip()
-                if raw_in.lower() in ["/exit", "/quit"]:
+                if not scheduled and raw_in.lower() in ["/exit", "/quit"]:
                     task_queue.task_done()
                     break
 
                 # Session slash commands stay outside the agent graph.
-                if raw_in.startswith("/"):
+                if not scheduled and raw_in.startswith("/"):
                     handled, msg = await handle_slash_command(
                         raw_in, session_store, app, config
                     )
@@ -408,6 +410,16 @@ async def async_main():
                         task_queue.task_done()
                         continue
 
+                # A reminder retains the creating Session even after the user
+                # switches tabs.  Keep this per-item config separate from the
+                # active terminal Session, including approval and resume calls.
+                run_config = task_run_config(queued_message, config)
+                if scheduled:
+                    cprint(
+                        "  \033[38;5;245m● 定时任务会话: "
+                        f"{queued_message.owner_session_id}\033[0m"
+                    )
+
                 spinner.current_words = spinner.action_words.copy()
                 random.shuffle(spinner.current_words)
                 
@@ -422,7 +434,7 @@ async def async_main():
                     stream_input = inputs
                     while True:
                         pending_agent_text = ""
-                        async for event in app.astream(stream_input, config=config, stream_mode="updates"):
+                        async for event in app.astream(stream_input, config=run_config, stream_mode="updates"):
                             for node_name, node_data in event.items():
                                 if node_name == "planner":
                                     plan = node_data.get("task_plan") or []
@@ -486,10 +498,10 @@ async def async_main():
                                     spinner.is_tool_calling = False
 
                         # 图停下来了：要么真的结束，要么卡在审批闸门
-                        calls = await apending_approval(app, config)
+                        calls = await apending_approval(app, run_config)
                         if not calls:
                             try:
-                                snap = await app.aget_state(config)
+                                snap = await app.aget_state(run_config)
                                 values = snap.values or {}
                                 terminal_status = render_terminal_status(values)
                                 if terminal_status:
@@ -543,10 +555,10 @@ async def async_main():
                         spinner.is_spinning = True
                         if answer in ("y", "yes", "是"):
                             cprint("  \033[38;5;108m● 已批准\033[0m")
-                            approve_prepare(app, config, calls)
+                            approve_prepare(app, run_config, calls)
                         elif answer in ("n", "no", "否"):
                             cprint("  \033[38;5;196m● 已拒绝\033[0m")
-                            await areject_prepare(app, config, calls)
+                            await areject_prepare(app, run_config, calls)
                         # prepare 只改状态不推进图；下一轮 astream(None) 负责续跑，
                         # 这样审批后的执行过程同样能流式显示出来
                         stream_input = None
@@ -559,7 +571,7 @@ async def async_main():
                 spinner.is_spinning = False
                 if not resume_only:
                     try:
-                        sid = config.get("configurable", {}).get("thread_id")
+                        sid = run_config.get("configurable", {}).get("thread_id")
                         if sid:
                             session_store.touch(
                                 sid,

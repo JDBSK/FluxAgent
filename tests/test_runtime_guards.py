@@ -1,3 +1,6 @@
+import pytest
+from tests.support.workspace import TOOL_CONFIG, office_context
+
 # -*- coding: utf-8 -*-
 """运行时门禁确定性测试：技能凭据、路径边界、日志背压、上下文水位。
 
@@ -241,7 +244,7 @@ class PathTests(unittest.TestCase):
                 (office / "link").symlink_to(outside, target_is_directory=True)
             except OSError:
                 self.skipTest("当前 Windows 配置不允许创建测试符号链接")
-            with patch.object(sandbox_tools, "OFFICE_DIR", str(office)):
+            with office_context(office):
                 for value in ("../office_other/a", "link/a", "/etc/passwd", "C:\\test", "D:relative"):
                     with self.subTest(value=value), self.assertRaises(PermissionError):
                         sandbox_tools._get_safe_path(value)
@@ -259,7 +262,7 @@ class PathTests(unittest.TestCase):
              patch("os.path.isfile", return_value=True), \
              patch("os.path.getsize", return_value=sandbox_tools.MAX_READ_BYTES), \
              patch("builtins.open", stream):
-            result = sandbox_tools.read_office_file.invoke({"filepath": "fake"})
+            result = sandbox_tools.read_office_file.invoke({"filepath": "fake"}, config=TOOL_CONFIG)
         stream().read.assert_called_once_with(sandbox_tools.MAX_READ_BYTES + 1)
         self.assertEqual(len(result), sandbox_tools.MAX_READ_BYTES)
 
@@ -268,7 +271,7 @@ class PathTests(unittest.TestCase):
              patch("os.path.exists", return_value=True), \
              patch("os.path.isfile", return_value=True), \
              patch("os.path.getsize", return_value=sandbox_tools.MAX_READ_BYTES + 5):
-            result = sandbox_tools.read_office_file.invoke({"filepath": "fake"})
+            result = sandbox_tools.read_office_file.invoke({"filepath": "fake"}, config=TOOL_CONFIG)
         self.assertIn("file_too_large", result)
 
 
@@ -304,3 +307,9 @@ class ContextValidationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.fixture(autouse=True)
+def _trusted_test_office(tmp_path):
+    with office_context(tmp_path):
+        yield

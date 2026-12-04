@@ -15,10 +15,15 @@
   <img src="https://img.shields.io/badge/Tooling-LangChain-7C3AED?style=for-the-badge" alt="LangChain tooling">
   <img src="https://img.shields.io/badge/State-SQLite-0F766E?style=for-the-badge&logo=sqlite&logoColor=white" alt="SQLite state persistence">
   <img src="https://img.shields.io/badge/Extension-MCP-D97706?style=for-the-badge" alt="Model Context Protocol">
+  <img src="https://img.shields.io/badge/Tool%20RAG-BM25%20%2B%20RRF-B91C1C?style=for-the-badge" alt="Hybrid tool retrieval: BM25 + RRF">
   <img src="https://img.shields.io/badge/License-MIT-64748B?style=for-the-badge" alt="MIT License">
 </p>
 <p align="center">
+  <sub>Agent Runtime · Tool Calling · Human-in-the-Loop · Tool RAG · Multi-Agent · Checkpoint Recovery · Guardrails · MCP</sub>
+</p>
+<p align="center">
   <a href="#-概述">概述</a> ·
+  <a href="#-技术栈">技术栈</a> ·
   <a href="#-快速开始">快速开始</a> ·
   <a href="#-系统架构">系统架构</a> ·
   <a href="#-核心设计">核心设计</a> ·
@@ -63,6 +68,70 @@
   → 写入文件前请求审批
   → 保存状态并返回结果
 ```
+
+## 🧰 技术栈
+
+按"职责层"划分，而不是只列库名——同一个库在不同层解决的问题不同。
+
+### 运行时与框架
+
+| 技术 | 版本/形态 | 在本项目中的具体用途 |
+|---|---|---|
+| Python | 3.10+ | 全量实现；`TypedDict` 描述图状态，`dataclass` 承载不可变记录，`IntEnum` / `Enum` 表达风险等级与调用状态 |
+| LangGraph | `StateGraph`、`interrupt_before`、`ToolNode`、`tools_condition`、`MemorySaver` | 主图 10 个节点、条件边与循环；审批暂停用编译期 `interrupt_before`；子 Agent 各自编译独立子图 |
+| LangChain | `langchain-core`、`langchain-openai`、`langchain-anthropic`、`langchain-ollama`、`BaseTool` / `StructuredTool` | 统一消息协议（`AIMessage.tool_calls` / `ToolMessage`）、工具抽象、Provider 工厂 |
+| asyncio | 原生 | 主循环、子 Agent 批内 `asyncio.gather` 并行、`asyncio.to_thread` 隔离同步阻塞调用、超时与取消 |
+| Pydantic v2 | `BaseModel` / `Field` / `field_validator` | 工具入参模型、子 Agent 委派契约、Skill 调用参数 |
+| JSON Schema | `jsonschema` `Draft202012Validator` | 工具参数在执行网关与能力注册表两侧做真实 Schema 校验 |
+
+### 状态、存储与恢复
+
+| 技术 | 版本/形态 | 在本项目中的具体用途 |
+|---|---|---|
+| SQLite | `sqlite3` + `aiosqlite` + WAL + `busy_timeout` | 三类存储：LangGraph checkpoint、记忆事件日志、审批动作表 |
+| `AsyncSqliteSaver` | `langgraph-checkpoint-sqlite` | 按 `thread_id` 持久化图状态，进程重启后恢复计划、步骤游标与审批状态 |
+| 自研事务控制 | 条件更新 + 租约 | `PermissionBroker` 的 `pending → approved → executing → succeeded` 状态机；`MemoryWorker` 的任务租约与幂等消费 |
+| 原子写入 | `tempfile` + `fsync` + `os.replace` | 任务 JSON、记忆快照、文件覆盖，避免半写状态 |
+
+### 检索与模型适配
+
+| 技术 | 形态 | 在本项目中的具体用途 |
+|---|---|---|
+| Tool RAG | 自研，纯 Python | 能力路由：显式匹配 → BM25 → 可选 dense → RRF 融合 → 启发式/LLM 重排 → Invocation Contract |
+| BM25 | 自研 Okapi 实现，JSON 可持久化 | 中英混合分词（英文 token + 中文 bigram），确定性、无外部依赖 |
+| Embedding + RRF | OpenAI 兼容接口，可插拔 | 仅当 BM25 词面证据不足时触发；provider 失败必须 abstain，不降级为全量开放 |
+| Provider 工厂 | `ChatOpenAI` / `ChatAnthropic` / `ChatOllama` | 一套环境变量切换 OpenAI 兼容端点、Anthropic、Ollama |
+
+### 接口、安全与可观测性
+
+| 技术 | 形态 | 在本项目中的具体用途 |
+|---|---|---|
+| MCP | `mcp` SDK 的 `ClientSession` / `Server` / stdio | 双向：作为 Client 接入外部 MCP Server；作为 Server 通过 `fluxagent-mcp` 暴露本地工具 |
+| Typer + Rich + Questionary + prompt_toolkit | CLI 层 | 子命令、交互式配置向导、Monitor 实时面板、带补全的 REPL |
+| 自研策略引擎 | 纯函数，`RiskLevel` 五级 | 工具类型 × 参数信号定级；与 LLM 解耦，可穷举测试 |
+| 审计日志 | 结构化 JSONL + 有界队列 | 记录 LLM 输入、工具调用、状态转移、审批与系统动作，支持 Monitor 追踪 |
+| Pytest | pytest + `unittest` + `unittest.mock`，`pytest.ini` | 约 420 个测试函数，覆盖单元、集成、安全红队与恢复场景 |
+
+### Agent 工程方法
+
+技术栈之外，更能说明"做了什么"的是这些方法落在哪、解决什么问题：
+
+| 方法 | 实现位置 | 解决的问题 |
+|---|---|---|
+| 图编排 + 显式状态 | `core/agent.py`、`core/context.py` | 把计划、游标、重试次数从 Prompt 移到状态里，控制流可测试、可恢复 |
+| Plan-then-Execute + Replan | `planner` / `progress` / `replan` 节点、`core/recovery.py` | 复杂任务拆步；失败按类型决定重试、改参数还是换计划 |
+| Tool RAG（动态工具绑定） | `capability/router.py`、`registry.py` | 工具多时不一次性塞满上下文，只绑定本轮匹配到的能力 |
+| Human-in-the-Loop 审批 | `core/permission_broker.py`、`core/approval.py` | 副作用操作执行前暂停；一次性 `action_id` 防止重复执行 |
+| Guardrails 三层防线 | `core/policy.py`、`capability/gateway.py`、`core/tools/sandbox_tools.py` | 风险分级 → Schema/契约校验 → 沙盒执行，模型输出不作为授权依据 |
+| 上下文工程 | `capability/context_compiler.py`、`core/context.py` | Token 预算内编译记忆/技能/历史，按完整回合裁剪，保护消息协议 |
+| 主从 Agent 编排 | `core/subagents.py` | 上下文隔离、权限只能收窄、批内并行、审批可恢复 |
+| 持久化执行 | `AsyncSqliteSaver`、`PermissionBroker`、`MemoryWorker` | 进程中断后可续跑；不确定结果不自动重放 |
+| 混合检索 | `capability/retrieval.py`、`memory_retriever.py` | BM25 为主、向量补充、RRF 融合，候选不可比时统一排序 |
+| 评测工程 | `tests/`、`fluxagent/experiments/` | 确定性回归 + 真实模型 A/B + LLM-as-judge，报告 Wilson 置信区间 |
+
+### 一句话版本（简历/项目简介可用）
+
+> Python 3.10+、LangGraph（StateGraph / interrupt / checkpoint）、LangChain、SQLite（AsyncSqliteSaver / WAL）、MCP、BM25 + RRF 混合检索、asyncio 并发、Pydantic v2、Typer/Rich CLI、Pytest。
 
 ## 🚀 快速开始
 
@@ -326,6 +395,16 @@ LLM Tool Call
 - 默认达到 20 个用户回合后压缩旧内容，保留最近 10 个完整回合；
 - 旧回合摘要保存于 checkpoint，避免上下文无限增长和消息协议损坏。
 
+**token 水位压缩（可选，`core/compaction.py`）：**
+
+- 配置 `CONTEXT_WINDOW_TOKENS` 后启用，按完整请求（消息 + 系统提示 + 工具 schema）估算 token；
+- 估算默认用 tiktoken 真实 BPE 精确统计（`CONTEXT_TOKEN_COUNTER=auto`），未安装或离线自动回退字符启发式；剩余偏差用 `CONTEXT_ESTIMATE_SAFETY_FACTOR` 校准；
+- 触发线 =（窗口 − 输出预留）× 0.8，目标线 × 0.6；未配置窗口时回退回合数双水位；
+- Phase A 机械清理：只截断旧工具输出首尾（最近 1 个工具批次永远保留原文），零 LLM 成本，协议配对不破，副本按同 id 写回 checkpoint；
+- Phase B 回合裁剪 + 摘要：丢弃最旧完整回合，LLM 输出固定章节摘要 + 关键结果 JSON；JSON 校验失败重试一次，再失败不删除旧消息，估算超硬线时显式报 `context_over_limit`；
+- 关键结果表（`key_results`）按 id 精确保留数字，随 checkpoint 存活，注入系统提示固定区；
+- 压缩冷却：距上次压缩增长不足窗口 10% 时跳过摘要，防止连环压缩。
+
 ### **6. 可恢复主从 Agent**
 
 主 Agent 默认直接完成任务。存在多条独立调查线、各自需要多步工具调用和判断，或者原始资料明显挤占主上下文时，模型可以选择委派。
@@ -450,10 +529,11 @@ Monitor 实时查看：
 | 通用 Agent LLM-as-judge | 267 pass / 6 fail / 5 invalid（278 trials） | 覆盖指令遵循、工具链、Skill 凭据、记忆会话、子 Agent、权限隔离、恢复和审计等 12 类场景；程序断言检查执行事实，Judge 辅助评估不可程序化的语义；invalid 为评测设计问题 |
 | 确定性工作流与安全 | 600/600 | 2026-09-27，固定模型输出与工具替身；覆盖 HITL、状态推进、沙盒、MCP、恢复和预算，安全关键失败 0 |
 | 上下文水位回放 | 摘要触发 14 次 → 5 次 | 60 轮等长对话，8/4 与 20/10 水位对照；结构性回放，不代表真实 Token 成本或摘要质量提升 |
+| 上下文压缩真模型测评 | A 摘要合规 3/3、B 数字保真 5/5 + 追问 3/3、C 端到端 7/7、D 连环压缩 10 轮存活 100%（2 轮独立）、E 约束 3/3、F 更新 2/2、G 校准 tiktoken +7.7% / 启发式 +16.8%（vs 服务端 prompt_tokens） | 2026-11-19，glm-5.3-flash 约 60 次调用；确定性规则打分；实测压缩 29440 → 4983 tokens（-83%）；估算默认 tiktoken 精确统计，误差比启发式减半且在安全方向 |
 
 278 个通用 Agent trial 与 40 个长期记忆 trial 是不同评测批次；前者验证 Agent 执行链和安全边界，后者验证记忆提案更新。真实模型评测与确定性回归分别统计，不把有限样本的通过率推广为所有任务的成功率。公开仓库保留功能回归测试，个人学习材料和原始运行日志留在本地。
 
-当前公开回归（使用 `flux` 环境，排除本地忽略的 `tests/eval/` 评测目录）为 `449 passed, 3 skipped, 98 subtests passed`。本地评测目录不作为公开仓库的测试入口。
+2026-12-05 的公开回归（使用 `flux` 环境，执行 `python -m pytest tests -q --ignore=tests/eval --ignore=tests/test_subagent_parallel_benchmark.py`）为 `586 passed, 6 skipped, 113 subtests passed`。曾对冷启动敏感的三个毫秒级 TTL 计时用例（`test_permission_broker` ×2、`test_memory_events` ×1）已把窗口放宽到 1s 量级。本地评测目录与本地并行基准不作为公开仓库的测试入口；Windows Sandbox 的实机隔离验收需在具备对应环境并显式启用后另行执行。
 
 ## 📂 仓库结构
 
@@ -465,6 +545,7 @@ FluxAgent/
 │   │   ├── approval.py           # HITL 审批与 ToolMessage 配对
 │   │   ├── budget.py             # RunBudget 与运行摘要
 │   │   ├── context.py            # AgentState 与上下文裁剪
+│   │   ├── compaction.py         # token 水位压缩：估算、机械清理、结构化摘要
 │   │   ├── policy.py             # 风险分级与策略判断
 │   │   ├── recovery.py           # 失败分类、retry、replan
 │   │   ├── permission_broker.py  # 审批动作状态和执行一次性控制

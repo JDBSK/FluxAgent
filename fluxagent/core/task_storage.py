@@ -10,6 +10,14 @@ import os
 import tempfile
 from pathlib import Path
 
+from .workspace import LEGACY_SESSION_ID, session_id_from_config
+
+
+def scheduled_task_owner(task: dict) -> str:
+    """Legacy reminders belong to the legacy Session, never the active one."""
+    owner = task["owner_session_id"] if "owner_session_id" in task else LEGACY_SESSION_ID
+    return session_id_from_config({"configurable": {"thread_id": owner}})
+
 
 def write_tasks_atomic(path, tasks) -> None:
     """把任务列表原子写入 path；失败时抛异常且旧文件保持不变。"""

@@ -12,6 +12,7 @@
      返回 skill_not_executable，引导模型依据说明直接回答。
 """
 
+import asyncio
 import hashlib
 import json
 import os
@@ -29,6 +30,7 @@ from langchain_core.tools import StructuredTool
 
 from .config import SKILLS_DIR
 from .tools.sandbox_tools import execute_office_shell
+from .workspace import WorkspaceError, config_for_workspace, session_id_from_config
 
 
 MAX_SKILL_BYTES = 64 * 1024  # 技能说明书大小上限：不截断授权，超限即拒绝
@@ -152,8 +154,10 @@ class LazySkillLoader:
 
     @staticmethod
     def _session_id(config: RunnableConfig | None) -> str | None:
-        value = (config or {}).get("configurable", {}).get("thread_id")
-        return str(value) if value is not None and str(value).strip() else None
+        try:
+            return session_id_from_config(config)
+        except WorkspaceError:
+            return None
 
     def _issue_grant(self, session: str, path: str, version: str) -> str:
         now = time.monotonic()
@@ -381,7 +385,38 @@ class LazySkillLoader:
                         f" 可用脚本：{', '.join(scripts)}",
                     )
 
-            return execute_office_shell.invoke({"command": actual_cmd}, config=config)
+            # Pass only this registered package to the isolated runner.  Its
+            # contents are snapshotted into the task input; the shared skills
+            # root is never mounted or copied into a Session's office here.
+            shell_config = config_for_workspace(config, session)
+            shell_config["configurable"] = {
+                **shell_config["configurable"],
+                "sandbox_skill_source": os.path.dirname(path),
+                "sandbox_skill_mount": f"skills/{skill_info['folder']}",
+            }
+            return execute_office_shell.invoke({"command": actual_cmd}, config=shell_config)
+
+        async def async_lazy_runner(
+            mode: str, command: str = "", help_token: str = "",
+            config: RunnableConfig = None,
+        ) -> str:
+            cancel = threading.Event()
+            run_config = dict(config or {})
+            run_config["configurable"] = {
+                **run_config.get("configurable", {}), "sandbox_cancel_event": cancel,
+            }
+            worker = asyncio.create_task(asyncio.to_thread(
+                lazy_runner, mode, command, help_token, config=run_config,
+            ))
+            try:
+                return await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                cancel.set()
+                try:
+                    await asyncio.shield(worker)
+                except Exception:
+                    pass
+                raise
 
         if skill_info.get("scripts"):
             usage_hint = (
@@ -397,6 +432,7 @@ class LazySkillLoader:
 
         return StructuredTool.from_function(
             func=lazy_runner,
+            coroutine=async_lazy_runner,
             name=skill_info["name"],
             description=mini_description,
             args_schema=DynamicSkillInput,

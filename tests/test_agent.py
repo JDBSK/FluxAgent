@@ -632,5 +632,230 @@ class TestAgent(unittest.TestCase):
         )
 
 
+class TestWatermarkCompaction(unittest.TestCase):
+    """token 水位压缩端到端：窗口 10000/预留 1000 → 触发线 7200、目标线 5400。
+
+    大回合统一用 1200 字符 ascii（≈300 token），单个回合 ≈600 token。
+    测试钉住启发式计数器：fixture 用重复 ASCII 构造体量，tiktoken 对重复
+    内容压缩极强会改变估算；计数器保真由真模型测评 G 项（usage 校准）负责。
+    """
+
+    WINDOW = 10000
+    RESERVE = 1000
+
+    DIGEST = (
+        "[Primary request] 用户在做上下文压缩联调测试\n"
+        "[Constraints] 无\n[Completed work] 历史回合已完成\n[Decisions] 无\n"
+        "[Unanswered questions] 无\n"
+        '```json\n{"results": [{"id": "t1.total", "value": "12580.50", '
+        '"note": "订单42"}]}\n```'
+    )
+
+    def setUp(self):
+        os.environ["CONTEXT_TOKEN_COUNTER"] = "heuristic"
+        from fluxagent.core.compaction import reset_token_counter
+
+        reset_token_counter()
+
+    def tearDown(self):
+        os.environ.pop("CONTEXT_TOKEN_COUNTER", None)
+        from fluxagent.core.compaction import reset_token_counter
+
+        reset_token_counter()
+
+    @staticmethod
+    def _big_turn(index: int):
+        return [
+            HumanMessage(content="h" * 1200, id=f"bh{index}"),
+            AIMessage(content="a" * 1200, id=f"ba{index}"),
+        ]
+
+    def _app(self, mock_get_provider, llm, **overrides):
+        from langgraph.checkpoint.memory import MemorySaver
+
+        from fluxagent.core.agent import create_agent_app
+
+        mock_get_provider.return_value = llm
+        params = dict(
+            tools=[],
+            require_approval=False,
+            enable_planner=False,
+            context_window_tokens=self.WINDOW,
+            context_output_reserve_tokens=self.RESERVE,
+            checkpointer=MemorySaver(),  # 跨 invoke 状态与 update_state 需要
+        )
+        params.update(overrides)
+        return create_agent_app(**params)
+
+    @patch('fluxagent.core.agent.get_provider')
+    def test_watermark_compaction_produces_summary_and_key_results(self, mock_get_provider):
+        from fluxagent.core.agent import create_agent_app
+        from tests.support.stub import ScriptedLLM
+
+        llm = ScriptedLLM(script=["你好呀", self.DIGEST])
+        app = self._app(mock_get_provider, llm)
+        config = {"configurable": {"thread_id": "wm-1"}}
+
+        app.invoke({"messages": [HumanMessage(content="你好")]}, config)
+        app.update_state(config, {"messages": [m for i in range(14) for m in self._big_turn(i)]})
+        result = app.invoke(
+            {"messages": [HumanMessage(content="第15轮问题")]}, config
+        )
+
+        self.assertEqual(result["task_status"], "done")
+        self.assertIn("[Primary request]", result.get("summary") or "")
+        self.assertEqual(result["key_results"]["t1.total"]["value"], "12580.50")
+        self.assertGreater(result["last_compaction_tokens"], 0)
+        # 至少丢弃 5 个回合（10 条消息），当前问题原文保留
+        self.assertLessEqual(len(result["messages"]), 22)
+        self.assertTrue(
+            any(m.content == "第15轮问题" for m in result["messages"])
+        )
+        summary = result["last_run_summary"]
+        self.assertEqual(summary["context_trim_count"], 1)
+        self.assertEqual(summary["summary_llm_calls"], 1)
+        self.assertEqual(summary["key_results_count"], 1)
+        # 第二次 LLM 调用是摘要：带固定章节与旧摘要输入，不再是 200 字符盲截；
+        # 首次压缩时 key_results 还为空，无 [Key results table] 段
+        summary_prompt = str(llm.calls[1][-1].content)
+        self.assertIn("[Discarded turns]", summary_prompt)
+        self.assertNotIn("[Key results table]", summary_prompt)
+
+    @patch('fluxagent.core.agent.get_provider')
+    def test_watermark_summary_failure_keeps_messages(self, mock_get_provider):
+        from tests.support.stub import ScriptedLLM
+
+        llm = ScriptedLLM(script=["你好呀", "not json one", "still no json"])
+        app = self._app(mock_get_provider, llm)
+        config = {"configurable": {"thread_id": "wm-2"}}
+
+        app.invoke({"messages": [HumanMessage(content="你好")]}, config)
+        before = 2 + 14  # invoke1 的 2 条 + 7 个大回合
+        app.update_state(config, {"messages": [m for i in range(7) for m in self._big_turn(i)]})
+        result = app.invoke(
+            {"messages": [HumanMessage(content="第8轮问题")]}, config
+        )
+
+        self.assertEqual(result["task_status"], "done")
+        # 摘要两次解析失败：不删旧消息、不更新摘要
+        self.assertEqual(result.get("compaction_failures"), 1)
+        self.assertIn(result.get("summary") or "", ("", None))
+        self.assertEqual(len(result["messages"]), before + 2)  # + 当前问题 + 回复
+        self.assertEqual(result["last_run_summary"]["summary_llm_calls"], 2)
+
+    @patch('fluxagent.core.agent.get_provider')
+    def test_watermark_cooldown_skips_second_compaction(self, mock_get_provider):
+        from tests.support.stub import ScriptedLLM
+
+        llm = ScriptedLLM(
+            script=["你好呀", self.DIGEST, "第二轮回答", "第三轮回答"]
+        )
+        # 冷却比例 0.9：上次压缩后估算的 1.9 倍以内不重复摘要
+        app = self._app(
+            mock_get_provider, llm, compaction_min_growth_ratio=0.9
+        )
+        config = {"configurable": {"thread_id": "wm-3"}}
+
+        app.invoke({"messages": [HumanMessage(content="你好")]}, config)
+        app.update_state(config, {"messages": [m for i in range(11) for m in self._big_turn(i)]})
+        app.invoke({"messages": [HumanMessage(content="第12轮问题")]}, config)
+        # 增加约 2 个回合：估算重新超过触发线，但既低于冷却阈值，
+        # 也低于硬线（冷却跳过是安全的，不会触发 context_over_limit）
+        app.update_state(config, {"messages": [m for i in range(2) for m in self._big_turn(100 + i)]})
+        result = app.invoke(
+            {"messages": [HumanMessage(content="继续问题")]}, config
+        )
+
+        self.assertEqual(result["task_status"], "done")
+        # invoke1(1) + invoke2(摘要+主回答=2) + invoke3(仅主回答=1) = 4 次调用
+        self.assertEqual(len(llm.calls), 4)
+        self.assertEqual(result["last_run_summary"]["context_trim_count"], 0)
+        self.assertEqual(result["last_run_summary"]["summary_llm_calls"], 0)
+
+    @patch('fluxagent.core.agent.get_provider')
+    def test_watermark_cleanup_truncates_old_batch_keeps_recent(self, mock_get_provider):
+        import os as _os
+
+        from fluxagent.core.tools.builtins import read_office_file
+        from fluxagent.core.workspace import workspace_for_session
+        from tests.support.stub import ScriptedLLM
+
+        big = "X" * 20000
+        # office 沙盒按线程隔离：sessions/<thread_id>/office
+        office_dir = workspace_for_session("wm-4").ensure_exists().office_dir
+        big_path = _os.path.join(office_dir, "wm_big.txt")
+        with open(big_path, "w", encoding="utf-8") as handle:
+            handle.write(big)
+        self.addCleanup(lambda: _os.path.exists(big_path) and _os.remove(big_path))
+
+        llm = ScriptedLLM(
+            script=[
+                [{"name": "read_office_file", "args": {"filepath": "wm_big.txt"}}],
+                [{"name": "read_office_file", "args": {"filepath": "wm_big.txt"}}],
+                "第一轮完成",
+            ]
+        )
+        # read_office_file 是 builtin，始终在契约内；文本不触发显式 scope，
+        # 走混合路由 + token 水位路径。窗口放大到 20000：新常数下工具输出
+        # 估算更高，需要保证 Phase A 后落在触发线与硬线之间。
+        mock_get_provider.return_value = llm
+        from langgraph.checkpoint.memory import MemorySaver
+
+        from fluxagent.core.agent import create_agent_app
+
+        app = create_agent_app(
+            tools=[read_office_file],
+            require_approval=False,
+            enable_planner=False,
+            context_window_tokens=20000,
+            context_output_reserve_tokens=1000,
+            checkpointer=MemorySaver(),
+        )
+        config = {"configurable": {"thread_id": "wm-4"}}
+
+        # 截断发生在 invoke1 的工具循环内：第三轮 agent_node 时 Tool1 已是
+        # 较早批次（Tool2 为最近批次受保护），Phase A 直接生效。
+        result1 = app.invoke(
+            {"messages": [HumanMessage(content="读取 office 目录里 wm_big.txt 文件的全部内容")]},
+            config,
+        )
+        result = app.invoke({"messages": [HumanMessage(content="继续")]}, config)
+        self.assertEqual(result["task_status"], "done")
+        # invoke1 三次（两个工具批次 + 收尾）+ invoke2 一次主回答，无摘要调用
+        self.assertEqual(len(llm.calls), 4)
+        tool_msgs = [m for m in result["messages"] if isinstance(m, ToolMessage)]
+        self.assertEqual(len(tool_msgs), 2)
+        self.assertIn("工具输出已截断", str(tool_msgs[0].content))
+        # 最近一批永远保留原文
+        self.assertEqual(str(tool_msgs[1].content), big)
+        # 机械清理节省的字符数进入 invoke1 的运行摘要（20000 - 400 - 200）
+        self.assertEqual(
+            result1["last_run_summary"]["tool_outputs_cleaned_chars"],
+            20000 - 400 - 200,
+        )
+
+    def test_window_validation_rejects_bad_configs(self):
+        from fluxagent.core.agent import create_agent_app
+
+        with self.assertRaises(ValueError):
+            create_agent_app(
+                tools=[], context_window_tokens=1000,
+                context_output_reserve_tokens=2000,
+            )
+        with self.assertRaises(ValueError):
+            create_agent_app(
+                tools=[], context_window_tokens=self.WINDOW,
+                context_output_reserve_tokens=self.RESERVE,
+                context_trigger_ratio=0.5, context_target_ratio=0.8,
+            )
+        with self.assertRaises(ValueError):
+            create_agent_app(
+                tools=[], context_window_tokens=self.WINDOW,
+                context_output_reserve_tokens=self.RESERVE,
+                tool_output_head_chars=100, tool_output_tail_chars=100,
+                tool_output_min_chars=150,
+            )
+
+
 if __name__ == '__main__':
     unittest.main()

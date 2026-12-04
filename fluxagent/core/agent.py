@@ -51,7 +51,36 @@ from .budget import (
     bump_tool_rounds,
     init_run_clock,
 )
-from .config import CONTEXT_KEEP_TURNS, CONTEXT_TRIGGER_TURNS, MEMORY_DIR
+from .compaction import (
+    INITIAL_SYSTEM_TOKENS,
+    build_compaction_prompt,
+    cleanup_tool_outputs,
+    estimate_request_tokens,
+    estimate_text_tokens,
+    estimate_tool_schema_tokens,
+    group_turns,
+    merge_key_results,
+    parse_compaction_output,
+    retry_suffix,
+    select_turns_to_drop,
+)
+from .config import (
+    COMPACTION_MIN_GROWTH_RATIO,
+    CONTEXT_ESTIMATE_SAFETY_FACTOR,
+    CONTEXT_KEEP_TURNS,
+    CONTEXT_OUTPUT_RESERVE_TOKENS,
+    CONTEXT_TARGET_RATIO,
+    CONTEXT_TRIGGER_RATIO,
+    CONTEXT_TRIGGER_TURNS,
+    CONTEXT_WINDOW_TOKENS,
+    KEY_RESULTS_MAX_ENTRIES,
+    KEY_RESULTS_MAX_VALUE_CHARS,
+    MEMORY_DIR,
+    TOOL_OUTPUT_CLEANUP_IN_TURN,
+    TOOL_OUTPUT_HEAD_CHARS,
+    TOOL_OUTPUT_MIN_CHARS,
+    TOOL_OUTPUT_TAIL_CHARS,
+)
 from .context import (
     STEP_DONE,
     STEP_FAILED,
@@ -606,6 +635,18 @@ def create_agent_app(
     permission_broker=None,
     context_trigger_turns: int = CONTEXT_TRIGGER_TURNS,
     context_keep_turns: int = CONTEXT_KEEP_TURNS,
+    context_window_tokens: Optional[int] = CONTEXT_WINDOW_TOKENS,
+    context_trigger_ratio: float = CONTEXT_TRIGGER_RATIO,
+    context_target_ratio: float = CONTEXT_TARGET_RATIO,
+    context_output_reserve_tokens: int = CONTEXT_OUTPUT_RESERVE_TOKENS,
+    tool_output_head_chars: int = TOOL_OUTPUT_HEAD_CHARS,
+    tool_output_tail_chars: int = TOOL_OUTPUT_TAIL_CHARS,
+    tool_output_min_chars: int = TOOL_OUTPUT_MIN_CHARS,
+    tool_output_cleanup_in_turn: bool = TOOL_OUTPUT_CLEANUP_IN_TURN,
+    key_results_max_entries: int = KEY_RESULTS_MAX_ENTRIES,
+    key_results_max_value_chars: int = KEY_RESULTS_MAX_VALUE_CHARS,
+    compaction_min_growth_ratio: float = COMPACTION_MIN_GROWTH_RATIO,
+    context_estimate_safety_factor: float = CONTEXT_ESTIMATE_SAFETY_FACTOR,
     *,
     enable_subagents: Optional[bool] = None,
     subagent_specs: Optional[list] = None,
@@ -643,6 +684,18 @@ def create_agent_app(
         permission_broker: 一次性动作审批账本；None 时使用进程内账本。
         context_trigger_turns: 上下文裁剪高水位，默认 20 个用户回合。
         context_keep_turns: 裁剪后的低水位，默认保留最近 10 个用户回合。
+        context_window_tokens: 模型上下文窗口大小；None（默认取环境变量，未配置
+            时）保持回合数双水位路径。配置后启用 token 水位压缩。
+        context_trigger_ratio: 触发线占可用输入（窗口-输出预留）的比例，默认 0.8。
+        context_target_ratio: 压缩目标线比例，默认 0.6，必须小于触发线。
+        context_output_reserve_tokens: 为模型输出预留的 token 数。
+        tool_output_head_chars / tool_output_tail_chars: 机械清理保留的工具输出
+            首尾字符数。
+        tool_output_min_chars: 超过该长度才截断工具输出（短输出无损保留）。
+        tool_output_cleanup_in_turn: 是否允许机械清理当前回合内较早批次的工具输出。
+        key_results_max_entries / key_results_max_value_chars: 关键结果表上限。
+        compaction_min_growth_ratio: 压缩冷却——距上次压缩增长不足窗口该比例时
+            跳过本次摘要，防止连环压缩调用。
         enable_subagents: 是否注册 delegate_task 委派工具；None 表示自动判定
             （默认工具集时开启；显式传 tools 时保持旧行为，除非显式传 True）。
         subagent_specs: 自定义预设子 Agent 角色集合；None 用内置两个只读角色。
@@ -664,6 +717,22 @@ def create_agent_app(
     if context_keep_turns >= context_trigger_turns:
         raise ValueError(
             "context_keep_turns must be smaller than context_trigger_turns")
+    if context_window_tokens is not None:
+        if context_window_tokens <= context_output_reserve_tokens:
+            raise ValueError(
+                "context_window_tokens must exceed context_output_reserve_tokens")
+        if not 0.0 < context_target_ratio < context_trigger_ratio < 1.0:
+            raise ValueError(
+                "require 0 < context_target_ratio < context_trigger_ratio < 1")
+    if tool_output_min_chars <= tool_output_head_chars + tool_output_tail_chars:
+        raise ValueError(
+            "tool_output_min_chars must exceed head_chars + tail_chars")
+    if key_results_max_entries <= 0 or key_results_max_value_chars <= 0:
+        raise ValueError("key_results limits must be positive")
+    if not 0.0 < compaction_min_growth_ratio < 1.0:
+        raise ValueError("compaction_min_growth_ratio must be a ratio in (0, 1)")
+    if context_estimate_safety_factor < 1.0:
+        raise ValueError("context_estimate_safety_factor must be >= 1.0")
 
     if capability_registry is not None:
         # 统一 Registry 是唯一事实源：可执行工具来自 descriptor 的 operation；
@@ -1124,7 +1193,8 @@ def create_agent_app(
         return scoped, label
 
     def _tool_preflight(
-        call: dict[str, Any], *, thread_id: str, user_text: str
+        call: dict[str, Any], *, thread_id: str, user_text: str,
+        config: RunnableConfig | None,
     ) -> str | None:
         """Validate the selected tool and payload without acquiring breaker permits."""
         name = str(call.get("name") or "")
@@ -1145,7 +1215,7 @@ def create_agent_app(
             and getattr(tool, "func", None) is not None
             and getattr(tool, "func", None) is getattr(workspace_tool, "func", None)
         ):
-            return sandbox_tools.preflight_tool_call(name, args)
+            return sandbox_tools.preflight_tool_call(name, args, config=config)
         return None
 
     def _reset_turn_scope(thread_id: str) -> None:
@@ -1417,7 +1487,8 @@ def create_agent_app(
         for call, original_call in zip(gate_calls, original_calls):
             call_id = str(call.get("id", ""))
             preflight_error = await asyncio.to_thread(
-                _tool_preflight, call, thread_id=thread_id, user_text=user_text
+                _tool_preflight, call, thread_id=thread_id, user_text=user_text,
+                config=config,
             )
             if preflight_error:
                 rejected_messages.append(ToolMessage(
@@ -1614,7 +1685,14 @@ def create_agent_app(
                 ))
         if executable_calls:
             messages[-1] = messages[-1].model_copy(update={"tool_calls": executable_calls})
-            result_state = await tool_node.ainvoke({"messages": messages})
+            try:
+                result_state = await tool_node.ainvoke({"messages": messages}, config=config)
+            except asyncio.CancelledError:
+                for action_id in broker_claims.values():
+                    await asyncio.shield(asyncio.to_thread(
+                        permission_broker.mark_unknown, action_id, "execution_cancelled",
+                    ))
+                raise
             produced = list(result_state.get("messages", [])) + memory_call_messages
         else:
             produced = memory_call_messages
@@ -1817,6 +1895,13 @@ def create_agent_app(
             "context_chars_before_trim": 0,
             "context_chars_after_trim": 0,
             "summary_llm_calls": 0,
+            # 水位压缩的回合级指标（key_results/last_compaction_tokens/
+            # last_system_prompt_tokens 与 summary 同语义，跨回合保留，不在此重置）
+            "compaction_failures": 0,
+            "tool_outputs_cleaned_chars": 0,
+            "context_estimate_tokens": 0,
+            "last_usage_total_tokens": 0,
+            "last_usage_prompt_tokens": 0,
             "last_run_summary": {},
             "successful_tool_calls": {},
             "processed_tool_call_ids": [],
@@ -2001,6 +2086,112 @@ def create_agent_app(
         updates["last_run_summary"] = build_run_summary({**state, **updates})
         return updates
 
+    def _plan_watermark_compaction(
+        state: AgentState,
+        raw_messages: list,
+        scoped_tools: List[BaseTool],
+        thread_id: str,
+    ) -> tuple[list, list, dict]:
+        """Token 水位压缩的决策阶段（无 LLM）：估算 → Phase A 机械清理 → Phase B 回合选择。
+
+        返回 (final_msgs, discarded_msgs, updates)。discarded_msgs 非空时由
+        agent_node 发起一次摘要 LLM 调用，解析校验通过才允许删除旧消息；
+        updates 携带机械清理的同 id 副本（经 add_messages 同 id 替换写回 state）
+        与本轮估算指标。触线判断基于完整请求：消息正文 + 系统提示基线 +
+        工具 schema，而不是只数回合数。
+        """
+        available = context_window_tokens - context_output_reserve_tokens
+        trigger_line = available * context_trigger_ratio
+        target_line = available * context_target_ratio
+        system_tokens = int(
+            state.get("last_system_prompt_tokens") or INITIAL_SYSTEM_TOKENS
+        )
+        tool_tokens = estimate_tool_schema_tokens(scoped_tools)
+
+        def _estimate(messages: list) -> int:
+            # 安全系数乘在估算上（>=1.0）：启发式对部分分词器偏低，宁可
+            # 早压缩不可晚触发；1.0 保持纯启发式行为。
+            return int(
+                estimate_request_tokens(
+                    messages, system_tokens=system_tokens, tool_tokens=tool_tokens
+                )
+                * context_estimate_safety_factor
+            )
+
+        estimate_before = _estimate(raw_messages)
+        updates: dict[str, Any] = {"context_estimate_tokens": estimate_before}
+
+        # 冷却：距上次压缩增长不足窗口比例时跳过，防止连环摘要调用。
+        # 但估算已超硬线时冷却失效——安全优先于节流，此时必须尝试压缩。
+        last_compaction = int(state.get("last_compaction_tokens") or 0)
+        if (
+            last_compaction
+            and estimate_before < last_compaction * (1.0 + compaction_min_growth_ratio)
+            and estimate_before < available
+        ):
+            return list(raw_messages), [], updates
+        if estimate_before < trigger_line:
+            return list(raw_messages), [], updates
+
+        # ---- Phase A：机械清理旧工具输出（零 LLM 成本，成对不破） ----
+        cleaned_view, cleanup_copies, saved_chars = cleanup_tool_outputs(
+            raw_messages,
+            allow_in_turn=tool_output_cleanup_in_turn,
+            head_chars=tool_output_head_chars,
+            tail_chars=tool_output_tail_chars,
+            min_chars=tool_output_min_chars,
+        )
+        if saved_chars:
+            updates["messages"] = cleanup_copies
+            updates["tool_outputs_cleaned_chars"] = (
+                int(state.get("tool_outputs_cleaned_chars") or 0) + saved_chars
+            )
+            audit_logger.log_event(
+                thread_id=thread_id,
+                event="system_action",
+                action="tool_outputs_cleaned",
+                saved_chars=saved_chars,
+            )
+        estimate_after_cleanup = _estimate(cleaned_view)
+        updates["context_estimate_tokens"] = estimate_after_cleanup
+        if estimate_after_cleanup < trigger_line:
+            return cleaned_view, [], updates
+
+        # ---- Phase B：选择要丢弃的最旧完整回合（孤儿消息一并清除） ----
+        turns, orphans = group_turns(cleaned_view)
+        if not turns:
+            return cleaned_view, [], updates
+        excess = estimate_after_cleanup - target_line
+        # 最多只丢弃 len(turns)-1 个回合：当前回合（用户最新问题原文）永远保留
+        drop_count = min(select_turns_to_drop(turns, int(excess)), len(turns) - 1)
+        if drop_count <= 0 and not orphans:
+            return cleaned_view, [], updates
+        discarded: list = list(orphans)
+        for turn in turns[:drop_count]:
+            discarded.extend(turn)
+        discarded_ids = {id(m) for m in discarded}
+        first_system = next(
+            (m for m in cleaned_view if isinstance(m, SystemMessage)), None
+        )
+        final_msgs: list = [first_system] if first_system else []
+        final_msgs.extend(
+            m
+            for m in cleaned_view
+            if id(m) not in discarded_ids and not isinstance(m, SystemMessage)
+        )
+        audit_logger.log_event(
+            thread_id=thread_id,
+            event="system_action",
+            action="watermark_compaction_planned",
+            estimate_before=estimate_before,
+            estimate_after_cleanup=estimate_after_cleanup,
+            trigger_line=int(trigger_line),
+            target_line=int(target_line),
+            turns_discarded=drop_count,
+            orphans_discarded=len(orphans),
+        )
+        return final_msgs, discarded, updates
+
     async def agent_node(state: AgentState, config: RunnableConfig) -> dict:
         """调用 LLM 处理当前状态，并生成回复或工具调用。"""
         thread_id = config.get("configurable", {}).get(
@@ -2072,19 +2263,54 @@ def create_agent_app(
                 )
 
         # 对话达到高水位后裁到低水位；旧回合压成摘要并用 RemoveMessage 删除。
+        # 三条路径：scope 切换直通 / token 水位（配置了窗口）/ legacy 回合数双水位。
         current_summary = state.get("summary", "")
+        compaction_mode = "legacy"
+        cleanup_updates: dict[str, Any] = {}
         if scope_label or len(scoped_tools) < len(actual_tools):
             # Explicit backend switches start a fresh task context. Keeping the old backend's
             # ToolMessages, or an inferred switch to a different capability,
             # encourages the model to repeat stale content or continue a failed
             # workflow. The current turn still retains its own ToolMessage.
             final_msgs, discarded_msgs = _latest_user_turn(raw_messages), []
+        elif context_window_tokens is not None:
+            compaction_mode = "watermark"
+            final_msgs, discarded_msgs, cleanup_updates = _plan_watermark_compaction(
+                state, raw_messages, scoped_tools, thread_id
+            )
         else:
             final_msgs, discarded_msgs = trim_context_messages(
                 raw_messages,
                 trigger_turns=context_trigger_turns,
                 keep_turns=context_keep_turns,
             )
+        if (
+            compaction_mode == "watermark"
+            and not discarded_msgs
+            and int(cleanup_updates.get("context_estimate_tokens") or 0)
+            >= context_window_tokens - context_output_reserve_tokens
+        ):
+            # 当前回合不可丢弃（用户最新问题必须保留原文），机械清理已到上限
+            # 仍超硬线：显式失败，不赌 provider 的 context_length_exceeded 400。
+            cleanup_msgs = cleanup_updates.get("messages") or []
+            if cleanup_msgs:
+                state_updates.setdefault("messages", []).extend(cleanup_msgs)
+            for key, value in cleanup_updates.items():
+                if key != "messages":
+                    state_updates[key] = value
+            audit_logger.log_event(
+                thread_id=thread_id,
+                event="system_action",
+                action="context_over_limit",
+                estimate_tokens=int(
+                    cleanup_updates.get("context_estimate_tokens") or 0
+                ),
+            )
+            state_updates.update(_budget_fail_update(
+                {**state, **state_updates},
+                "context_over_limit: current turn cannot be compacted further",
+            ))
+            return state_updates
         # 兼容旧会话：工具异常中断后，补齐未配对的 tool_calls，避免下一次
         # 请求被 OpenAI 兼容接口以消息协议 400 拒绝。
         final_msgs = repair_unpaired_tool_calls(final_msgs)
@@ -2114,10 +2340,18 @@ def create_agent_app(
                 "context_chars_after_trim": kept_metrics["characters"],
                 "summary_llm_calls": int(state.get("summary_llm_calls") or 0) + 1,
             })
+            audit_extra: dict[str, Any] = {}
+            if compaction_mode == "watermark":
+                audit_extra = {
+                    "estimate_tokens": int(
+                        cleanup_updates.get("context_estimate_tokens") or 0
+                    ),
+                }
             audit_logger.log_event(
                 thread_id=thread_id,
                 event="system_action",
                 action="context_trimmed",
+                mode=compaction_mode,
                 trigger_turns=context_trigger_turns,
                 keep_turns=context_keep_turns,
                 turns_before=before_metrics["turns"],
@@ -2125,30 +2359,145 @@ def create_agent_app(
                 turns_discarded=discarded_metrics["turns"],
                 chars_before=before_metrics["characters"],
                 chars_after=kept_metrics["characters"],
+                **audit_extra,
             )
-            summary_prompt = (
-                f"[existing summary]\n{current_summary if current_summary else 'none'}\n\n"
-                "[discarded turns]\n"
-                + "\n".join(
-                    f"- {getattr(m, 'type', '?')}: {str(getattr(m, 'content', ''))[:200]}"
-                    for m in discarded_msgs
+            if compaction_mode == "watermark":
+                # 固定章节摘要 + 关键结果 JSON。解析失败重试一次；再失败
+                # 不更新摘要、不删除旧消息，硬线之上才显式失败，不赌 400。
+                summary_prompt = build_compaction_prompt(
+                    current_summary,
+                    discarded_msgs,
+                    state.get("key_results") or {},
                 )
-                + "\n\nCompress into a concise recent summary. Keep facts, preferences, open items."
-            )  # 压缩上下文的prompt,把旧对话压缩成摘要,减少上下文长度,保留事实、偏好、未完成事项
-            state_updates.update(bump_llm_calls({**state, **state_updates}, 1))
-            new_summary_response = await _ainvoke(
-                llm, [HumanMessage(content=summary_prompt)], config={"callbacks": []}
-            )
-            active_summary = new_summary_response.content
-            state_updates["summary"] = active_summary
-            state_updates.setdefault("messages", [])
+                parsed: tuple[str, list] | None = None
+                for attempt in range(2):
+                    if attempt:
+                        summary_prompt += retry_suffix()
+                        state_updates["summary_llm_calls"] = (
+                            int(state_updates.get("summary_llm_calls") or 0) + 1
+                        )
+                    state_updates.update(bump_llm_calls({**state, **state_updates}, 1))
+                    summary_response = await _ainvoke(
+                        llm, [HumanMessage(content=summary_prompt)], config={"callbacks": []}
+                    )
+                    parsed = parse_compaction_output(
+                        summary_response.content,
+                        max_entries=key_results_max_entries,
+                        max_value_chars=key_results_max_value_chars,
+                    )
+                    if parsed is not None:
+                        break
+                if parsed is None:
+                    estimate_after = int(
+                        cleanup_updates.get("context_estimate_tokens") or 0
+                    )
+                    state_updates["compaction_failures"] = (
+                        int(state.get("compaction_failures") or 0) + 1
+                    )
+                    audit_logger.log_event(
+                        thread_id=thread_id,
+                        event="system_action",
+                        action="compaction_failed",
+                        attempts=2,
+                        estimate_tokens=estimate_after,
+                    )
+                    available = context_window_tokens - context_output_reserve_tokens
+                    if estimate_after >= available:
+                        # 摘要失败且估算已超硬线：显式失败，不赌 provider 的
+                        # context_length_exceeded 400。
+                        state_updates.update(_budget_fail_update(
+                            {**state, **state_updates},
+                            f"context_over_limit: estimate {estimate_after} >= available {available}",
+                        ))
+                        return state_updates
+                    # 硬线以内：本轮仍用裁剪后的视图发请求（协议安全），旧消息保留
+                    active_summary = current_summary
+                else:
+                    active_summary, result_entries = parsed
+                    merged_results, evicted_ids = merge_key_results(
+                        state.get("key_results") or {},
+                        result_entries,
+                        max_entries=key_results_max_entries,
+                        max_value_chars=key_results_max_value_chars,
+                    )
+                    state_updates["key_results"] = merged_results
+                    state_updates["summary"] = active_summary
+                    state_updates.setdefault("messages", [])
+                    for old in discarded_msgs:
+                        if getattr(old, "id", None):
+                            # 用 RemoveMessage 删除旧消息，减少上下文长度
+                            state_updates["messages"].append(RemoveMessage(id=old.id))
+                        else:
+                            # 无 id 消息删不掉：记审计，不静默丢弃
+                            audit_logger.log_event(
+                                thread_id=thread_id,
+                                event="system_action",
+                                action="compaction_skip_no_id",
+                                message_type=getattr(old, "type", "?"),
+                            )
+                    # 冷却基线 = 压缩后保留内容的完整请求估算（同安全系数口径）
+                    state_updates["last_compaction_tokens"] = int(
+                        estimate_request_tokens(
+                            final_msgs,
+                            system_tokens=int(
+                                state.get("last_system_prompt_tokens") or INITIAL_SYSTEM_TOKENS
+                            ),
+                            tool_tokens=estimate_tool_schema_tokens(scoped_tools),
+                        )
+                        * context_estimate_safety_factor
+                    )
+                    audit_logger.log_event(
+                        thread_id=thread_id,
+                        event="system_action",
+                        action="key_results_merged",
+                        merged_count=len(result_entries),
+                        evicted=evicted_ids,
+                        total_entries=len(merged_results),
+                    )
+            else:
+                summary_prompt = (
+                    f"[existing summary]\n{current_summary if current_summary else 'none'}\n\n"
+                    "[discarded turns]\n"
+                    + "\n".join(
+                        f"- {getattr(m, 'type', '?')}: {str(getattr(m, 'content', ''))[:200]}"
+                        for m in discarded_msgs
+                    )
+                    + "\n\nCompress into a concise recent summary. Keep facts, preferences, open items."
+                )  # 压缩上下文的prompt,把旧对话压缩成摘要,减少上下文长度,保留事实、偏好、未完成事项
+                state_updates.update(bump_llm_calls({**state, **state_updates}, 1))
+                new_summary_response = await _ainvoke(
+                    llm, [HumanMessage(content=summary_prompt)], config={"callbacks": []}
+                )
+                active_summary = new_summary_response.content
+                state_updates["summary"] = active_summary
+                state_updates.setdefault("messages", [])
 
-            for old in discarded_msgs:
-                if getattr(old, "id", None):
-                    # 用 RemoveMessage 删除旧消息，减少上下文长度
-                    state_updates["messages"].append(RemoveMessage(id=old.id))
+                for old in discarded_msgs:
+                    if getattr(old, "id", None):
+                        # 用 RemoveMessage 删除旧消息，减少上下文长度
+                        state_updates["messages"].append(RemoveMessage(id=old.id))
         else:
             active_summary = current_summary
+
+        # 机械清理的同 id 副本统一在此提交（与摘要/RemoveMessage 同一 state_updates
+        # 原子落盘，缩 checkpoint；无 id 副本只在 cleaned_view 里用于本轮请求）。
+        # 已被 RemoveMessage 的 id 必须过滤：先删后插会让被丢弃消息以截断形态复活。
+        if cleanup_updates:
+            cleanup_msgs = cleanup_updates.get("messages") or []
+            if cleanup_msgs:
+                removed_ids = {
+                    item.id
+                    for item in (state_updates.get("messages") or [])
+                    if isinstance(item, RemoveMessage)
+                }
+                state_updates.setdefault("messages", []).extend(
+                    m
+                    for m in cleanup_msgs
+                    if getattr(m, "id", None) not in removed_ids
+                )
+            for key, value in cleanup_updates.items():
+                if key != "messages":
+                    state_updates[key] = value
 
         # ---------- Context Compiler：选择性记忆 + 契约化系统提示 ----------
         # 用户画像不再整文件注入；按当前 intent/capability scope 检索相关记忆。
@@ -2284,6 +2633,27 @@ def create_agent_app(
                     "Use an alternative approach; do not repeat the same bad args."
                 )  # 包含上次失败信息，提醒不要重复同样的错误参数
 
+        # [Key results] 放在 sys_prompt 固定区（不进 compiler sections），
+        # 避免被 compiler 预算淘汰丢掉；数值必须按原样引用。
+        key_results = state.get("key_results") or {}
+        if key_results:
+            result_lines = []
+            for rid, item in list(key_results.items())[:key_results_max_entries]:
+                value = str(item.get("value", ""))[:key_results_max_value_chars]
+                note = str(item.get("note", ""))[:120]
+                result_lines.append(
+                    f"- {rid}: {value}" + (f"（{note}）" if note else "")
+                )
+            sys_prompt += (
+                "\n\n[Key results]\n"
+                + "\n".join(result_lines)
+                + "\n以上是经校验的关键任务结果；数值必须按原样引用，"
+                "仅当用户明确更正时才按对应 id 更新。"
+            )
+
+        # 下一轮水位估算的系统提示基线（含规则/计划/关键结果全部内容）
+        state_updates["last_system_prompt_tokens"] = estimate_text_tokens(sys_prompt)
+
         msgs_for_llm = [SystemMessage(content=sys_prompt)] + [
             m for m in final_msgs if not isinstance(m, SystemMessage)
         ]
@@ -2302,6 +2672,14 @@ def create_agent_app(
         # "prefer" instruction competing with unrelated MCP descriptions.
         # 透传运行 config（thread_id/callbacks/run_id），供追踪与回调使用。
         response = await _ainvoke(llm.bind_tools(scoped_tools), msgs_for_llm, config)  # 真正能使用的工具，无法模型不能单凭文字凭空获取新工具
+        # 服务端 usage 回填：只做审计校准（估算 vs 实际），不参与触发判断。
+        # prompt 侧 token 是校准请求估算的正确对象——total 混入 completion
+        # 长度，波动大不可比。
+        _token_usage = (getattr(response, "response_metadata", None) or {}).get("token_usage") or {}
+        if _token_usage.get("prompt_tokens"):
+            state_updates["last_usage_prompt_tokens"] = int(_token_usage["prompt_tokens"])
+        if _token_usage.get("total_tokens"):
+            state_updates["last_usage_total_tokens"] = int(_token_usage["total_tokens"])
         unverified_claim = _has_unverified_action_claim(response.content)  # 检测 LLM 回复中是否有声称执行了操作但没有结构化 tool_calls 的情况
         if not response.tool_calls:
             recovered = _install_call_from_user_request(
@@ -2855,6 +3233,7 @@ def create_agent_app(
                 preflight_error = _tool_preflight(
                     call, thread_id=thread_id,
                     user_text=str(last_human.content) if last_human else "",
+                    config=config,
                 )
                 if preflight_error:
                     note = preflight_error
@@ -2955,7 +3334,7 @@ def create_agent_app(
         user_text = str(last_human.content) if last_human else ""
         thread_id = _thread_id(config)
         if any(
-            _tool_preflight(call, thread_id=thread_id, user_text=user_text)
+            _tool_preflight(call, thread_id=thread_id, user_text=user_text, config=config)
             for call in tool_calls
         ):
             target = "policy_block"

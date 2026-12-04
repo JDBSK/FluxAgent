@@ -5,11 +5,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import HumanMessage, ToolMessage
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from fluxagent.core.agent import create_agent_app
-from fluxagent.core.approval import aapprove, apending_approval, areject
+from fluxagent.core.approval import REJECT_NOTE, aapprove, apending_approval, areject
 from fluxagent.core.permission_broker import PermissionBroker
 from fluxagent.core.tools import sandbox_tools
 from tests.support.stub import ScriptedLLM
@@ -26,13 +26,13 @@ class TestAgentCheckpointIntegration(unittest.IsolatedAsyncioTestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             database = str(Path(directory) / "state.sqlite3")
-            office = Path(directory) / "office"
-            office.mkdir()
+            office = Path(directory) / "sessions" / config["configurable"]["thread_id"] / "office"
+            office.mkdir(parents=True)
 
             with patch("fluxagent.core.agent.MEMORY_DIR", directory), \
                     patch("fluxagent.core.agent.get_provider",
                           return_value=ScriptedLLM(script=[[call]])), \
-                    patch.object(sandbox_tools, "OFFICE_DIR", str(office)):
+                    patch("fluxagent.core.config.WORKSPACE_DIR", directory):
                 async with AsyncSqliteSaver.from_conn_string(database) as saver:
                     with PermissionBroker(database) as broker:
                         app = create_agent_app(
@@ -56,7 +56,7 @@ class TestAgentCheckpointIntegration(unittest.IsolatedAsyncioTestCase):
             with patch("fluxagent.core.agent.MEMORY_DIR", directory), \
                     patch("fluxagent.core.agent.get_provider",
                           return_value=ScriptedLLM(script=["好的"])), \
-                    patch.object(sandbox_tools, "OFFICE_DIR", str(office)):
+                    patch("fluxagent.core.config.WORKSPACE_DIR", directory):
                 async with AsyncSqliteSaver.from_conn_string(database) as saver:
                     with PermissionBroker(database) as broker:
                         app = create_agent_app(
@@ -88,32 +88,47 @@ class TestAgentCheckpointIntegration(unittest.IsolatedAsyncioTestCase):
                             "persisted",
                         )
 
-    async def test_rejected_main_action_does_not_write_or_complete(self):
+    async def test_rejecting_a_write_cancels_the_full_batch(self):
         config = {"configurable": {"thread_id": "main-reject"}}
-        call = {
+        read_call = {
+            "name": "read_office_file",
+            "id": "read-first",
+            "args": {"filepath": "source.txt"},
+        }
+        write_call = {
             "name": "write_office_file",
             "id": "write-reject",
             "args": {"filepath": "rejected.txt", "content": "must-not-write", "mode": "w"},
         }
         with tempfile.TemporaryDirectory() as directory:
             database = str(Path(directory) / "state.sqlite3")
-            office = Path(directory) / "office"
-            office.mkdir()
+            office = Path(directory) / "sessions" / config["configurable"]["thread_id"] / "office"
+            office.mkdir(parents=True)
+            (office / "source.txt").write_text("source", encoding="utf-8")
             with patch("fluxagent.core.agent.MEMORY_DIR", directory), \
                     patch("fluxagent.core.agent.get_provider",
-                          return_value=ScriptedLLM(script=[[call]])), \
-                    patch.object(sandbox_tools, "OFFICE_DIR", str(office)):
+                          return_value=ScriptedLLM(script=[[read_call, write_call]])), \
+                    patch("fluxagent.core.config.WORKSPACE_DIR", directory):
                 async with AsyncSqliteSaver.from_conn_string(database) as saver:
                     with PermissionBroker(database) as broker:
                         app = create_agent_app(
-                            tools=[sandbox_tools.write_office_file],
+                            tools=[sandbox_tools.read_office_file, sandbox_tools.write_office_file],
                             checkpointer=saver,
                             permission_broker=broker,
                             enable_planner=False,
                             require_approval=True,
                         )
-                        await app.ainvoke({"messages": [HumanMessage(content="拒绝写入")]}, config)
+                        await app.ainvoke(
+                            {"messages": [HumanMessage(content="读取 source.txt，写入 rejected.txt")]},
+                            config,
+                        )
                         pending = await apending_approval(app, config)
+                        self.assertEqual([call["id"] for call in pending], ["write-reject"])
                         result = await areject(app, config, pending)
                         self.assertNotEqual(result["task_status"], "done")
                         self.assertFalse((office / "rejected.txt").exists())
+                        self.assertEqual(
+                            [(message.tool_call_id, message.content)
+                             for message in result["messages"] if isinstance(message, ToolMessage)],
+                            [("read-first", REJECT_NOTE), ("write-reject", REJECT_NOTE)],
+                        )

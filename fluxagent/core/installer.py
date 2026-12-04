@@ -9,6 +9,8 @@ execute_office_shell 绕过网络与路径策略。远程来源默认只接受 G
 
 MCP 安装会识别常见 Node/Python 项目、准备隔离依赖、执行必要构建并完成
 协议握手，验证成功后才登记。第三方安装和构建脚本仍受 EXEC 审批保护。
+这些安装命令和已登记的 MCP 服务在宿主运行，属于单独的管理信任边界，
+不受普通 Shell/Skill 的 Windows Sandbox 后端保护。
 """
 
 import asyncio

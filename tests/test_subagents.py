@@ -5,6 +5,7 @@
 （子图内策略闸门：已知副作用工具 fail-closed、危险参数硬拒绝）。
 """
 import asyncio
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import re
@@ -22,6 +23,8 @@ import fluxagent.core.subagents as sub
 from fluxagent.core.agent import create_agent_app
 from fluxagent.core.approval import apending_approval, approve_prepare, pending_approval
 from fluxagent.core.policy import PolicyConfig, RiskLevel
+from fluxagent.core import config as app_config
+from fluxagent.core.workspace import workspace_from_config
 
 
 @tool
@@ -59,6 +62,16 @@ def call(name, args, ident="call-1"):
 
 CONFIG = {"configurable": {"thread_id": "parent-session", "run_id": "parent-run"}}
 LOOKUP_READ_POLICY = PolicyConfig(tool_base_overrides={"lookup": RiskLevel.READ})
+
+
+@contextmanager
+def session_office(root, config=CONFIG):
+    """Give this test's trusted Session a real, isolated office directory."""
+    with patch.object(app_config, "WORKSPACE_DIR", str(root)), patch.object(
+        app_config, "OFFICE_DIR", str(Path(root) / "office"),
+    ):
+        office = Path(workspace_from_config(config).ensure_exists().office_dir)
+        yield office
 
 
 class RegistryTests(unittest.TestCase):
@@ -399,8 +412,7 @@ class SubagentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_default_role_reads_office_file_but_cannot_write(self):
         from fluxagent.core.tools import sandbox_tools
-        with tempfile.TemporaryDirectory() as d:
-            root = Path(d)
+        with tempfile.TemporaryDirectory() as d, session_office(d) as root:
             (root / "notes.txt").write_text("fixture evidence", encoding="utf-8")
             def flow(messages, config):
                 results = [m for m in messages if m.type == "tool"]
@@ -412,14 +424,13 @@ class SubagentTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("subagent_policy_block", results[-1].content)
                 return AIMessage(content="Read evidence; write unavailable.")
             self.model.fn = flow
-            with patch.object(sandbox_tools, "OFFICE_DIR", d):
-                result = json.loads(await sub.SubagentRunner().arun(
-                    "code_reviewer", "Read notes.txt", config=CONFIG))
+            result = json.loads(await sub.SubagentRunner().arun(
+                "code_reviewer", "Read notes.txt", config=CONFIG))
             self.assertEqual(result["status"], "blocked")
             self.assertEqual(result["blocked_calls"][0]["tool"], "write_office_file")
             self.assertFalse((root / "forbidden.txt").exists())
 
-    async def test_parent_skill_token_cannot_authorize_child(self):
+    async def test_child_uses_parent_session_skill_token_once(self):
         import fluxagent.core.skill_loader as skills
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
@@ -435,12 +446,7 @@ class SubagentTests(unittest.IsolatedAsyncioTestCase):
                     tool_messages = [m for m in messages if m.type == "tool"]
                     if not tool_messages:
                         return call("demo", {"mode": "run", "command": "echo hi", "help_token": parent_token}, "bad")
-                    if len(tool_messages) == 1:
-                        self.assertIn("权限拒绝", tool_messages[-1].content)
-                        return call("demo", {"mode": "help"}, "help")
-                    if len(tool_messages) == 2:
-                        token = re.search(r"help_token: ([A-Za-z0-9_-]+)", tool_messages[-1].content).group(1)
-                        return call("demo", {"mode": "run", "command": "echo hi", "help_token": token}, "run")
+                    self.assertEqual(tool_messages[-1].content, "executed")
                     return AIMessage(content="completed")
                 self.model.fn = flow
                 skill_policy = PolicyConfig(
@@ -450,11 +456,14 @@ class SubagentTests(unittest.IsolatedAsyncioTestCase):
                 ).arun("reader", "task", config=CONFIG))
                 self.assertEqual(answer["status"], "completed")
                 shell.invoke.assert_called_once()
+                child_config = shell.invoke.call_args.kwargs["config"]["configurable"]
+                self.assertEqual(child_config["workspace_session_id"], CONFIG["configurable"]["thread_id"])
+                self.assertNotEqual(child_config["thread_id"], CONFIG["configurable"]["thread_id"])
                 audit_text = str(self.logger.log_event.call_args_list)
                 self.assertNotIn(parent_token, audit_text)
-                # 跨作用域拒绝没有消费父会话的凭据
-                self.assertEqual(skill.invoke({"mode": "run", "command": "echo hi", "help_token": parent_token},
-                                              config=CONFIG), "executed")
+                # Parent and child share one owner and one-use credential.
+                self.assertIn("权限拒绝", skill.invoke({"mode": "run", "command": "echo hi", "help_token": parent_token},
+                                                       config=CONFIG))
 
 
 class ParentIntegrationTests(unittest.TestCase):
@@ -728,11 +737,11 @@ class DynamicRoleTests(unittest.IsolatedAsyncioTestCase):
             call("write_office_file", args, "w1"))
         runner = sub.SubagentRunner(dynamic_tools=[sandbox_tools.write_office_file])
         with tempfile.TemporaryDirectory() as directory, \
-             patch.object(sandbox_tools, "OFFICE_DIR", directory):
+             session_office(directory) as office:
             result = json.loads(await runner.arun(
                 "writer", "task", config=CONFIG, instructions="Write files",
                 tool_names=["write_office_file"]))
-            self.assertFalse((Path(directory) / "x.txt").exists())
+            self.assertFalse((office / "x.txt").exists())
 
         self.assertEqual(result["status"], "approval_required")
         self.assertEqual(len(result["action_ids"]), 1)
@@ -754,7 +763,7 @@ class DynamicRoleTests(unittest.IsolatedAsyncioTestCase):
                     return call("read_office_file", {"filepath": "../../secret.txt"}, "escape")
                 return AIMessage(content="report done")
             self.model.fn = flow
-            with patch.object(sandbox_tools, "OFFICE_DIR", d):
+            with session_office(d):
                 result = json.loads(await sub.SubagentRunner().arun(
                     "reader", "task", config=CONFIG, instructions="Read files",
                     tool_names=["read_office_file"]))
@@ -800,8 +809,8 @@ class DelegatedApprovalIntegrationTests(unittest.TestCase):
              patch("fluxagent.core.agent.get_provider", return_value=Parent()), \
              patch.object(sub, "get_provider", return_value=child), \
              patch.object(sub, "audit_logger"), \
-             patch.object(sandbox_tools, "OFFICE_DIR", directory):
-            target = Path(directory) / "approved.txt"
+             session_office(directory, config) as office:
+            target = office / "approved.txt"
             target.write_text("seed", encoding="utf-8")
             app = create_agent_app(
                 tools=[sandbox_tools.write_office_file],
@@ -842,7 +851,7 @@ class DelegatedApprovalIntegrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, \
              patch.object(sub, "get_provider", return_value=child), \
              patch.object(sub, "audit_logger"), \
-             patch.object(sandbox_tools, "OFFICE_DIR", directory):
+             session_office(directory) as office:
             with PermissionBroker(Path(directory) / "state.sqlite3") as broker:
                 runner = sub.SubagentRunner([writer], permission_broker=broker,
                                             checkpointer=MemorySaver())
@@ -856,7 +865,7 @@ class DelegatedApprovalIntegrationTests(unittest.TestCase):
                 resumed, _ = asyncio.run(runner.run_call(
                     delegated, config=CONFIG, run_state=run))
                 self.assertEqual(resumed.status, "rejected")
-                self.assertFalse((Path(directory) / "rejected.txt").exists())
+                self.assertFalse((office / "rejected.txt").exists())
 
     def test_file_change_during_approval_fails_with_conflict(self):
         from fluxagent.core.permission_broker import PermissionBroker
@@ -872,8 +881,8 @@ class DelegatedApprovalIntegrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, \
              patch.object(sub, "get_provider", return_value=child), \
              patch.object(sub, "audit_logger"), \
-             patch.object(sandbox_tools, "OFFICE_DIR", directory):
-            target = Path(directory) / "conflict.txt"
+             session_office(directory) as office:
+            target = office / "conflict.txt"
             target.write_text("before", encoding="utf-8")
             with PermissionBroker(Path(directory) / "state.sqlite3") as broker:
                 runner = sub.SubagentRunner([writer], permission_broker=broker,
@@ -1008,7 +1017,7 @@ class AsyncDelegatedApprovalIntegrationTests(unittest.IsolatedAsyncioTestCase):
              patch("fluxagent.core.agent.get_provider", return_value=Parent()), \
              patch.object(sub, "get_provider", return_value=child), \
              patch.object(sub, "audit_logger"), \
-             patch.object(sandbox_tools, "OFFICE_DIR", directory):
+             session_office(directory) as office:
             database = str(Path(directory) / "state.sqlite3")
             async with AsyncSqliteSaver.from_conn_string(database) as memory:
                 with PermissionBroker(database) as broker:
@@ -1030,7 +1039,7 @@ class AsyncDelegatedApprovalIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     result = await app.ainvoke(None, CONFIG)
                     self.assertEqual(result["messages"][-1].content, "parent finished")
                     self.assertEqual(
-                        (Path(directory) / "async.txt").read_text(encoding="utf-8"),
+                        (office / "async.txt").read_text(encoding="utf-8"),
                         "persisted",
                     )
                     child_checkpoint = await memory.aget_tuple({

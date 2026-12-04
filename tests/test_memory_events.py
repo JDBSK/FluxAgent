@@ -50,9 +50,11 @@ class TestMemoryEventLog(unittest.TestCase):
                 {"key": "ep:retry", "value": "网络失败", "verified": True, "ttl_seconds": 86400},
                 session_id="s",
             )
-            claimed = log.claim(lock_seconds=0.01)
+            # 锁窗口放宽到 1s 量级：毫秒级窗口对冷启动 GC/磁盘延迟敏感，
+            # 曾导致顺序敏感的偶发失败；1s 提供 100 倍余量且只增加 1s 测试时长。
+            claimed = log.claim(lock_seconds=1.0)
             self.assertIsNotNone(claimed)
-            time.sleep(0.03)
+            time.sleep(1.1)
             self.assertTrue(projector.process_one())
             self.assertEqual(len(store.all_records()), 1)
 
@@ -74,7 +76,8 @@ class TestMemoryEventLog(unittest.TestCase):
             log = MemoryEventLog(
                 os.path.join(tmp, "events.sqlite3"),
                 max_attempts=2,
-                retry_base_seconds=0.01,
+                # 退避基值放宽到 0.5s：毫秒级退避对冷启动调度延迟敏感
+                retry_base_seconds=0.5,
             )
 
             class BrokenStore:
@@ -87,9 +90,11 @@ class TestMemoryEventLog(unittest.TestCase):
                 {"key": "ep:broken", "value": "真实结果", "verified": True},
             )
             self.assertFalse(projector.process_one())
-            time.sleep(0.02)
+            # 第一次失败后退避 0.5s 才能重认领
+            time.sleep(0.7)
             self.assertFalse(projector.process_one())
-            time.sleep(0.02)
+            # 第二次失败达到 max_attempts=2，永久失败、无退避
+            time.sleep(1.2)
             self.assertFalse(projector.process_one())
             self.assertEqual(log.pending_count(), 0)
 

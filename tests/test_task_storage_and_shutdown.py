@@ -47,7 +47,8 @@ class AtomicTaskTests(unittest.TestCase):
         with patch.object(builtins, "TASKS_FILE", str(self.path)):
             for repeat, count in (("invalid", None), ("daily", 0), ("daily", -1), (None, 2)):
                 result = builtins.schedule_task.invoke({"target_time": future, "description": "test",
-                                                        "repeat": repeat, "repeat_count": count})
+                                                        "repeat": repeat, "repeat_count": count},
+                                                       config={"configurable": {"thread_id": "local_geek_master"}})
                 self.assertIn("设定失败", result)
         self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), [{"id": "original"}])
 

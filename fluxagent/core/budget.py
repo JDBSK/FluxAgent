@@ -117,6 +117,11 @@ def build_run_summary(state: dict[str, Any], now: Optional[float] = None) -> dic
         "context_chars_before_trim": int(state.get("context_chars_before_trim") or 0),
         "context_chars_after_trim": int(state.get("context_chars_after_trim") or 0),
         "summary_llm_calls": int(state.get("summary_llm_calls") or 0),
+        # token 水位压缩指标（未配置窗口时全程为 0）
+        "context_estimate_tokens": int(state.get("context_estimate_tokens") or 0),
+        "compaction_failures": int(state.get("compaction_failures") or 0),
+        "tool_outputs_cleaned_chars": int(state.get("tool_outputs_cleaned_chars") or 0),
+        "key_results_count": len(state.get("key_results") or {}),
         "budget_exceeded_reason": state.get("budget_exceeded_reason") or "",
         "last_failure_class": state.get("last_failure_class") or "",
         "elapsed_seconds": elapsed,

@@ -203,6 +203,8 @@ class TestAsyncApprovalHelpers(unittest.IsolatedAsyncioTestCase):
         config = {"configurable": {"thread_id": "async_test"}}
 
         self.assertEqual(await apending_approval(app, config), calls)
+        app.aget_state.assert_awaited_once_with(config)
+        app.aget_state.reset_mock()
         await areject_prepare(app, config, calls, reason="denied")
 
         app.aget_state.assert_awaited_once_with(config)

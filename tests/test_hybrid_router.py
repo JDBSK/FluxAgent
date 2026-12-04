@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from unittest.mock import MagicMock, patch
 
 from fluxagent.capability.descriptors import (
     CapabilityDescriptor,
@@ -18,6 +19,7 @@ from fluxagent.capability.retrieval import (
     DeterministicEmbedding,
     Document,
     EmbeddingError,
+    EmbeddingProvider,
     rrf_fuse,
 )
 from fluxagent.capability.router import HeuristicReranker, HybridRouter
@@ -181,6 +183,31 @@ class TestHybridRouter(unittest.TestCase):
         decision = self.router.decide("1加1等于几", self.snapshot)
         self.assertIn(decision.route, {"answer_without_tools", "clarify"})
         self.assertEqual(decision.allowed_tool_ids, ())
+
+    def test_weak_dense_neighbors_do_not_authorize_unrelated_tools(self):
+        self.router.embedding_provider = MagicMock(spec=EmbeddingProvider)
+        with patch.object(
+            self.router._dense,
+            "search",
+            return_value=[("cap:cap.market", 0.22), ("cap:cap.cooking", 0.21)],
+        ), patch.object(self.router.reranker, "rerank") as rerank:
+            decision = self.router.decide("1加1等于几", self.snapshot)
+        self.assertEqual(decision.route, "answer_without_tools")
+        self.assertEqual(decision.capability_ids, ())
+        self.assertEqual(self.router.build_contract(decision, self.snapshot).tools, {})
+        rerank.assert_not_called()
+
+    def test_strong_dense_match_routes_without_shared_words(self):
+        self.router.embedding_provider = MagicMock(spec=EmbeddingProvider)
+        with patch.object(
+            self.router._dense, "search", return_value=[("cap:cap.weather", 0.82)]
+        ):
+            decision = self.router.decide("明天出门带伞", self.snapshot)
+        self.assertEqual(decision.route, "route")
+        self.assertEqual(decision.capability_ids, ("cap.weather",))
+        self.assertTrue(
+            self.router.build_contract(decision, self.snapshot).allows("mcp_cap.weather_op")
+        )
 
     def test_explicit_alias_routes_directly(self):
         decision = self.router.decide("使用菜谱服务帮我看看吃什么", self.snapshot)

@@ -29,6 +29,7 @@ from .provider import get_provider
 from .recovery import tool_result_failed
 from .tools import sandbox_tools
 from .tools.sandbox_tools import list_office_files, read_office_file
+from .workspace import config_for_workspace, workspace_for_session
 
 
 @dataclass(frozen=True)
@@ -398,7 +399,8 @@ class SubagentRunner:
             self._emit(parent_thread, run, "ai_message", content=_redact(answer)[: self.max_result_chars])
             return {"messages": [reply], "final_status": status}
 
-        def gate_node(state: ChildState) -> dict[str, Any]:
+        def gate_node(state: ChildState, config: RunnableConfig) -> dict[str, Any]:
+            tool_config = config_for_workspace(config, parent_thread)
             messages = state.get("messages") or []
             calls = getattr(messages[-1], "tool_calls", None) or []
             action_ids = dict(state.get("action_ids") or {})
@@ -418,7 +420,7 @@ class SubagentRunner:
                 # parent agent.  This runs before an approval record is created,
                 # so invalid paths/commands never become approval prompts.
                 preflight_error = sandbox_tools.preflight_tool_call(
-                    name, call.get("args") or {}
+                    name, call.get("args") or {}, config=tool_config
                 )
                 if preflight_error:
                     blocked[call_id] = {
@@ -472,7 +474,8 @@ class SubagentRunner:
                     unresolved.append(action_id)
             return {"pending_action_ids": unresolved}
 
-        async def tools_node(state: ChildState) -> dict[str, Any]:
+        async def tools_node(state: ChildState, config: RunnableConfig) -> dict[str, Any]:
+            tool_config = config_for_workspace(config, parent_thread)
             messages = state.get("messages") or []
             calls = getattr(messages[-1], "tool_calls", None) or []
             action_ids = state.get("action_ids") or {}
@@ -524,7 +527,9 @@ class SubagentRunner:
                             "工具或参数与人工批准的内容不一致，未执行。",
                         )
                     elif (
-                        preflight_error := sandbox_tools.preflight_tool_call(name, args)
+                        preflight_error := sandbox_tools.preflight_tool_call(
+                            name, args, config=tool_config
+                        )
                     ):
                         content = preflight_error
                     elif not await asyncio.to_thread(self.permission_broker.claim, action_id):
@@ -532,16 +537,23 @@ class SubagentRunner:
                     else:
                         guard = nullcontext()
                         if name == "write_office_file" and isinstance(action.args.get("filepath"), str):
-                            target = sandbox_tools._get_safe_path(action.args["filepath"])
-                            guard = sandbox_tools._path_lock(target)
+                            owner_workspace = workspace_for_session(parent_thread)
+                            sandbox_tools._get_safe_path(action.args["filepath"], workspace=owner_workspace)
+                            guard = sandbox_tools._path_lock(owner_workspace.office_dir)
                         try:
                             def invoke_approved() -> str:
                                 with guard:
                                     if not self.permission_broker.resource_is_current(action):
                                         return _error("resource_conflict", "审批后目标文件发生变化，拒绝覆盖。")
-                                    return _text(tools[name].invoke(action.args))
+                                    return _text(tools[name].invoke(action.args, config=tool_config))
 
-                            content = await asyncio.to_thread(invoke_approved)
+                            if getattr(tools[name], "coroutine", None) is not None and name != "write_office_file":
+                                if not await asyncio.to_thread(self.permission_broker.resource_is_current, action):
+                                    content = _error("resource_conflict", "审批后目标文件发生变化，拒绝覆盖。")
+                                else:
+                                    content = _text(await tools[name].ainvoke(action.args, config=tool_config))
+                            else:
+                                content = await asyncio.to_thread(invoke_approved)
                             probe = ToolMessage(content=content, tool_call_id=call_id, name=name)
                             if tool_result_failed(probe):
                                 await asyncio.to_thread(
@@ -551,6 +563,11 @@ class SubagentRunner:
                                 await asyncio.to_thread(
                                     self.permission_broker.succeed, action_id, content
                                 )
+                        except asyncio.CancelledError:
+                            await asyncio.shield(asyncio.to_thread(
+                                self.permission_broker.mark_unknown, action_id, "execution_cancelled",
+                            ))
+                            raise
                         except Exception as exc:  # noqa: BLE001
                             content = _error("tool_exception", type(exc).__name__)
                             await asyncio.to_thread(
@@ -566,7 +583,7 @@ class SubagentRunner:
                         ).assessments[0]
                         retries = 2 if assessment.level == RiskLevel.READ else 0
                         for retry in range(retries + 1):
-                            content = _text(await tools[name].ainvoke(args))
+                            content = _text(await tools[name].ainvoke(args, config=tool_config))
                             if not _is_retryable_result(content) or retry == retries:
                                 break
                             await asyncio.sleep(0.1 * (2**retry))
@@ -694,6 +711,7 @@ class SubagentRunner:
         }
         if config.get("callbacks") is not None:
             child_config["callbacks"] = config["callbacks"]
+        child_config = config_for_workspace(child_config, parent_thread)
 
         graph = self._build_graph(spec, parent_thread, run)
         first_run = not run_state

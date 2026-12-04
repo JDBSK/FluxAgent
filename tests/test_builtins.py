@@ -14,6 +14,8 @@ from fluxagent.core.tools.builtins import (
 )
 from fluxagent.core.config import MEMORY_DIR, TASKS_FILE
 
+SCHEDULE_CONFIG = {"configurable": {"thread_id": "local_geek_master"}}
+
 
 class TestBuiltInTools(unittest.TestCase):
 
@@ -113,7 +115,7 @@ class TestScheduledTasks(unittest.TestCase):
 
         target_time = future_time.strftime("%Y-%m-%d %H:%M:%S")
 
-        result = schedule_task.invoke({"target_time": target_time, "description": "喝水提醒"})
+        result = schedule_task.invoke({"target_time": target_time, "description": "喝水提醒"}, config=SCHEDULE_CONFIG)
         self.assertIn("任务已成功加入队列", result)
         self.assertIn("喝水提醒", result)
 
@@ -129,7 +131,7 @@ class TestScheduledTasks(unittest.TestCase):
         """测试调度任务 - 无效时间格式"""
         from fluxagent.core.tools.builtins import schedule_task
 
-        result = schedule_task.invoke({"target_time": "invalid_time", "description": "测试任务"})
+        result = schedule_task.invoke({"target_time": "invalid_time", "description": "测试任务"}, config=SCHEDULE_CONFIG)
         self.assertIn("设定失败：时间格式错误", result)
 
     def test_list_scheduled_tasks_empty(self):
@@ -140,7 +142,7 @@ class TestScheduledTasks(unittest.TestCase):
         with open(self.temp_file_name, 'w') as f:
             f.write("")
 
-        result = list_scheduled_tasks.invoke({})
+        result = list_scheduled_tasks.invoke({}, config=SCHEDULE_CONFIG)
         # 兼容两种可能的返回消息
         self.assertTrue("没有任何定时任务" in result or "任务列表为空" in result)
 
@@ -236,7 +238,7 @@ class TestScheduledTasksWithTasks(unittest.TestCase):
         """测试列出非空任务列表"""
         from fluxagent.core.tools.builtins import list_scheduled_tasks
 
-        result = list_scheduled_tasks.invoke({})
+        result = list_scheduled_tasks.invoke({}, config=SCHEDULE_CONFIG)
         self.assertIn("当前待执行任务列表", result)
         self.assertIn("任务 1", result)
         self.assertIn("任务 2", result)
@@ -245,11 +247,11 @@ class TestScheduledTasksWithTasks(unittest.TestCase):
         """测试删除计划任务"""
         from fluxagent.core.tools.builtins import delete_scheduled_task, list_scheduled_tasks
 
-        result = delete_scheduled_task.invoke({"task_id": "task1"})
+        result = delete_scheduled_task.invoke({"task_id": "task1"}, config=SCHEDULE_CONFIG)
         self.assertIn("已成功取消", result)
 
         # 验证任务已被删除
-        result = list_scheduled_tasks.invoke({})
+        result = list_scheduled_tasks.invoke({}, config=SCHEDULE_CONFIG)
         self.assertNotIn("任务 1", result)
         self.assertIn("任务 2", result)
 
@@ -257,7 +259,7 @@ class TestScheduledTasksWithTasks(unittest.TestCase):
         """测试删除不存在的任务"""
         from fluxagent.core.tools.builtins import delete_scheduled_task
 
-        result = delete_scheduled_task.invoke({"task_id": "nonexistent"})
+        result = delete_scheduled_task.invoke({"task_id": "nonexistent"}, config=SCHEDULE_CONFIG)
         self.assertIn("删除失败：未找到", result)
 
     def test_modify_scheduled_task(self):
@@ -272,11 +274,11 @@ class TestScheduledTasksWithTasks(unittest.TestCase):
 
         new_target_time = new_time.strftime("%Y-%m-%d %H:%M:%S")
 
-        result = modify_scheduled_task.invoke({"task_id": "task1", "new_time": new_target_time, "new_description": "修改后的任务 1"})
+        result = modify_scheduled_task.invoke({"task_id": "task1", "new_time": new_target_time, "new_description": "修改后的任务 1"}, config=SCHEDULE_CONFIG)
         self.assertIn("已成功更新", result)
 
         # 验证任务已被修改
-        result = list_scheduled_tasks.invoke({})
+        result = list_scheduled_tasks.invoke({}, config=SCHEDULE_CONFIG)
         self.assertIn("修改后的任务 1", result)
         self.assertIn(new_target_time, result)
 
@@ -284,14 +286,14 @@ class TestScheduledTasksWithTasks(unittest.TestCase):
         """测试修改计划任务 - 无效时间格式"""
         from fluxagent.core.tools.builtins import modify_scheduled_task
 
-        result = modify_scheduled_task.invoke({"task_id": "task1", "new_time": "invalid_time"})
+        result = modify_scheduled_task.invoke({"task_id": "task1", "new_time": "invalid_time"}, config=SCHEDULE_CONFIG)
         self.assertIn("修改失败：时间格式错误", result)
 
     def test_modify_nonexistent_task(self):
         """测试修改不存在的任务"""
         from fluxagent.core.tools.builtins import modify_scheduled_task
 
-        result = modify_scheduled_task.invoke({"task_id": "nonexistent", "new_description": "不存在的任务"})
+        result = modify_scheduled_task.invoke({"task_id": "nonexistent", "new_description": "不存在的任务"}, config=SCHEDULE_CONFIG)
         self.assertIn("修改失败：未找到", result)
 
 

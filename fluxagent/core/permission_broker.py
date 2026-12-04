@@ -84,7 +84,7 @@ def _loads(value: str | None, default: Any) -> Any:
         return default
 
 
-def _safe_resource_version(tool_name: str, args: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+def _safe_resource_version(tool_name: str, args: Mapping[str, Any], thread_id: str) -> Optional[dict[str, Any]]:
     if tool_name != "write_office_file":
         return None
     relative = args.get("filepath")
@@ -92,12 +92,11 @@ def _safe_resource_version(tool_name: str, args: Mapping[str, Any]) -> Optional[
         return None
     from .tools import sandbox_tools
 
-    base = os.path.realpath(sandbox_tools.OFFICE_DIR)
-    candidate = os.path.realpath(os.path.join(base, relative))
+    from .workspace import workspace_for_session
+
     try:
-        if os.path.commonpath([os.path.normcase(base), os.path.normcase(candidate)]) != os.path.normcase(base):
-            return None
-    except (OSError, ValueError):
+        candidate = sandbox_tools._get_safe_path(relative, workspace=workspace_for_session(thread_id))
+    except (OSError, TypeError, ValueError):
         return None
     try:
         stat = os.stat(candidate)
@@ -217,7 +216,7 @@ class PermissionBroker:
         immutable_args = dict(args or {})
         now = time.time()
         action_id = uuid4().hex
-        resource = _safe_resource_version(tool_name, immutable_args)
+        resource = _safe_resource_version(tool_name, immutable_args, thread_id)
         with self._lock:
             self._expire_locked(now)
             try:
@@ -373,8 +372,10 @@ class PermissionBroker:
     def resource_is_current(self, action: ActionRecord) -> bool:
         expected = action.resource_version
         if expected is None:
-            return True
-        current = _safe_resource_version(action.tool_name, action.args)
+            # A persisted pre-upgrade write approval has no reliable owner/path
+            # snapshot. Require fresh review instead of silently accepting it.
+            return action.tool_name != "write_office_file" or not isinstance(action.args.get("filepath"), str)
+        current = _safe_resource_version(action.tool_name, action.args, action.thread_id)
         return current == expected
 
     def purge_terminal(self, *, older_than_seconds: float = 86400.0) -> int:

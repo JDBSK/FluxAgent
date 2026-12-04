@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Office 沙箱工具，具有文件系统和子进程硬限制。
+"""Session file tools and fail-closed isolated script execution.
 
 文件系统边界通过词法和解析路径共同强制执行，以防止前缀冲突、符号链接和 Windows 连接逃逸 OFFICE_DIR。
 命令被解析为 argv 并使用 ``shell=False`` 执行；shell 语法、绝对路径、URL 和内联解释器代码在启动前被拒绝。
@@ -18,16 +18,55 @@ import platform
 import re
 import shlex
 import shutil
-import signal
 import subprocess
 import tempfile
 import threading
-import time
+import asyncio
+from contextvars import ContextVar
+from functools import wraps
 from dataclasses import dataclass, field
-from typing import Any, BinaryIO, Mapping
+from typing import Any, Mapping
+
+from langchain_core.runnables import RunnableConfig
 
 from .base import fluxagent_tool
 from ..config import OFFICE_DIR
+from ..workspace import SessionWorkspace, WorkspaceError, workspace_from_config
+
+
+_ACTIVE_WORKSPACE: ContextVar[SessionWorkspace | None] = ContextVar("office_workspace", default=None)
+_ACTIVE_SKILL_MOUNT: ContextVar[str | None] = ContextVar("office_skill_mount", default=None)
+
+
+def _workspace() -> SessionWorkspace:
+    selected = _ACTIVE_WORKSPACE.get()
+    if selected is None:
+        raise WorkspaceError("工位操作缺少可信的 Session 上下文。")
+    return selected.validate()
+
+
+def _workspace_bound(function):
+    """Keep one immutable owner through all helpers, including worker threads."""
+    @wraps(function)
+    def bound(*args, config: RunnableConfig = None, **kwargs):
+        if function.__name__ == "preflight_tool_call":
+            name = args[0] if args else kwargs.get("name")
+            if name not in {"list_office_files", "read_office_file", "write_office_file", "execute_office_shell"}:
+                return None
+        try:
+            selected = workspace_from_config(config)
+        except WorkspaceError as exc:
+            return _tool_error("workspace_missing", str(exc))
+        token = _ACTIVE_WORKSPACE.set(selected)
+        configurable = (config or {}).get("configurable", {})
+        mount = configurable.get("sandbox_skill_mount") if configurable.get("sandbox_skill_source") else None
+        skill_token = _ACTIVE_SKILL_MOUNT.set(mount if function.__name__ == "execute_office_shell" else None)
+        try:
+            return function(*args, config=config, **kwargs)
+        finally:
+            _ACTIVE_SKILL_MOUNT.reset(skill_token)
+            _ACTIVE_WORKSPACE.reset(token)
+    return bound
 
 
 SYS_OS                 = platform.system()
@@ -39,7 +78,6 @@ MAX_DIRECTORY_ENTRIES  = 1000
 
 _PATH_LOCKS_GUARD = threading.Lock()   # 互斥锁
 _PATH_LOCKS: dict[str, threading.RLock] = {}  # 路径锁字典
-_WORKSPACE_SHELL_LOCK = threading.RLock()  # 全局 shell 执行锁，避免并发执行导致的输出混乱
 
 
 def _path_lock(path: str) -> threading.RLock:
@@ -94,13 +132,13 @@ def _inside(base: str, candidate: str) -> bool:
         return False
 
 
-def _get_safe_path(relative_path: str) -> str:
+def _get_safe_path(relative_path: str, workspace: SessionWorkspace | None = None) -> str:
     """解析用户路径并拒绝遍历、符号链接或连接逃逸"""
     if not isinstance(relative_path, str):
         raise TypeError("路径必须是字符串。")
     if "\x00" in relative_path:
         raise PermissionError("路径包含 NUL 字符。")
-    base_lexical = os.path.abspath(OFFICE_DIR)
+    base_lexical = os.path.abspath((workspace or _workspace()).validate().office_dir)
     target_lexical = os.path.abspath(os.path.join(base_lexical, relative_path))
     if not _inside(os.path.normcase(base_lexical), os.path.normcase(target_lexical)):
         raise PermissionError(f"越权拦截：路径不在 office 内：{relative_path}")
@@ -108,6 +146,12 @@ def _get_safe_path(relative_path: str) -> str:
     target_resolved = os.path.realpath(target_lexical)
     if not _inside(os.path.normcase(base_resolved), os.path.normcase(target_resolved)):
         raise PermissionError(f"越权拦截：路径通过链接指向 office 外：{relative_path}")
+    # The legacy office contains the shared Skill registry. It belongs to the
+    # installer/loader, not to ordinary Session file operations.
+    from .. import config as app_config
+    shared = os.path.normcase(os.path.realpath(app_config.SKILLS_DIR))
+    if _inside(shared, os.path.normcase(target_resolved)):
+        raise PermissionError("共享技能由安装器和技能执行器管理，不能通过工位文件工具访问。")
     return target_resolved
 
 
@@ -132,6 +176,15 @@ def _safe_argument_path(value: str) -> bool:
     parts = token.replace("\\", "/").split("/")
     if ".." in parts:
         return False
+    mount = _ACTIVE_SKILL_MOUNT.get()
+    if isinstance(mount, str):
+        mount_parts = mount.replace("\\", "/").split("/")
+        if (len(mount_parts) == 2 and mount_parts[0] == "skills"
+                and mount_parts[1] not in {"", ".", ".."}
+                and [part.casefold() for part in parts[:2]] == [part.casefold() for part in mount_parts]):
+            # This path names the one trusted Skill snapshot inside the guest,
+            # not a host file available to builtins or ordinary file tools.
+            return True
     # 单文件名也可能是指向工位外的链接，不能只检查带分隔符的参数。
     try:
         _get_safe_path(token)
@@ -174,10 +227,8 @@ def _parse_command(command: str) -> list[str]:
     if executable in {"echo", "dir", "ls"}:
         args[0] = f"__fluxagent_builtin_{executable}__"
         return args
-    resolved = shutil.which(args[0])
-    if not resolved:
-        raise FileNotFoundError(f"找不到允许的可执行文件：{args[0]}")
-    args[0] = resolved
+    # Runtime lookup belongs to the isolated backend, never the host PATH.
+    args[0] = executable
     return args
 
 
@@ -464,126 +515,31 @@ def _run_compound(commands: list[_CompoundCommand]) -> tuple[int, str, str]:
     return last_rc, final_stdout, "\n".join(stderr_parts)
 
 
-def _terminate_process_tree(process: subprocess.Popen[bytes]) -> None:
-    """终止给定的子进程及其所有后代进程，适用于 Windows 或 POSIX 系统."""
-    if process.poll() is not None:
-        return
-    try:
-        if os.name == "nt":
-            subprocess.run(
-                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                shell=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=5,
-                check=False,
-            )
-        else:
-            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-    except (OSError, subprocess.SubprocessError):
-        pass
-    try:
-        process.wait(timeout=2)
-    except (OSError, subprocess.SubprocessError):
-        try:
-            process.kill()
-        except OSError:
-            pass
+def _run_command(args: list[str], config: RunnableConfig = None) -> tuple[int, str, str]:
+    """External programs run exclusively through the isolated backend."""
+    from ..sandbox_runner import SandboxRunner
 
-
-def _read_limited(
-    stream: BinaryIO | None,
-    chunks: list[bytes],
-    overflow: threading.Event,
-    total: list[int],
-    lock: threading.Lock,
-) -> None:
-    """读取一个进程流直到 EOF 或共享输出上限被超过."""
-    if stream is None:
-        return
+    selected = _workspace().ensure_exists()
+    runner = SandboxRunner()
+    configurable = (config or {}).get("configurable", {})
+    result = runner.run(
+        args, office_dir=selected.office_dir,
+        timeout_seconds=SHELL_TIMEOUT_SECONDS,
+        cancel_event=configurable.get("sandbox_cancel_event"),
+        skill_source=configurable.get("sandbox_skill_source"),
+        skill_mount=configurable.get("sandbox_skill_mount"),
+    )
     try:
-        while not overflow.is_set():
-            chunk = stream.read(4096)
-            if not chunk:
-                break
-            with lock:
-                remaining = MAX_SHELL_OUTPUT_BYTES - total[0]
-                if remaining <= 0:
-                    overflow.set()
-                    break
-                accepted = chunk[:remaining]
-                chunks.append(accepted)
-                total[0] += len(accepted)
-                if len(chunk) > remaining:
-                    overflow.set()
-                    break
+        if result.returncode == 0:
+            runner.import_outputs(result, office_dir=selected.office_dir)
+        return result.returncode, result.stdout, result.stderr
     finally:
-        try:
-            stream.close()
-        except OSError:
-            pass
-
-
-def _run_command(args: list[str]) -> tuple[int, str, str]:
-    """运行一个允许的 argv 命令，但不使用命令行 shell."""
-    if args and args[0].startswith("__fluxagent_builtin_"):
-        name = args[0].removeprefix("__fluxagent_builtin_").removesuffix("__")
-        if name == "echo":
-            return 0, " ".join(args[1:]) + "\n", ""
-        relative = args[1] if len(args) > 1 else "."
-        target = _get_safe_path(relative)
-        if not os.path.isdir(target):
-            return 1, "", f"不是目录：{relative}"
-        return 0, "\n".join(sorted(os.listdir(target))) + "\n", ""
-    popen_kwargs: dict[str, object] = {
-        "cwd": OFFICE_DIR, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE,
-        "stdin": subprocess.DEVNULL, "shell": False,
-    }
-    if os.name == "nt":
-        popen_kwargs["creationflags"] = getattr(
-            subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    else:
-        popen_kwargs["start_new_session"] = True
-    process = subprocess.Popen(args, **popen_kwargs)
-    stdout_parts: list[bytes] = []
-    stderr_parts: list[bytes] = []
-    overflow = threading.Event()
-    output_total = [0]
-    output_lock = threading.Lock()
-    readers = [
-        threading.Thread(
-            target=_read_limited,
-            args=(process.stdout, stdout_parts,
-                  overflow, output_total, output_lock),
-            daemon=True,
-        ),
-        threading.Thread(
-            target=_read_limited,
-            args=(process.stderr, stderr_parts,
-                  overflow, output_total, output_lock),
-            daemon=True,
-        ),
-    ]
-    for reader in readers:
-        reader.start()
-    deadline = time.monotonic() + SHELL_TIMEOUT_SECONDS
-    while process.poll() is None:
-        if overflow.is_set():
-            _terminate_process_tree(process)
-            raise OverflowError(f"命令输出超过 {MAX_SHELL_OUTPUT_BYTES} 字节限制。")
-        if time.monotonic() >= deadline:
-            _terminate_process_tree(process)
-            raise subprocess.TimeoutExpired(args, SHELL_TIMEOUT_SECONDS)
-        time.sleep(0.02)
-    for reader in readers:
-        reader.join(timeout=1)
-    stdout = b"".join(stdout_parts).decode("utf-8", errors="replace")
-    stderr = b"".join(stderr_parts).decode("utf-8", errors="replace")
-    return int(process.returncode or 0), stdout, stderr
+        runner.discard_outputs(result)
 
 
 @fluxagent_tool
-def list_office_files(sub_dir: str = "") -> str:
+@_workspace_bound
+def list_office_files(sub_dir: str = "", config: RunnableConfig = None) -> str:
     """列出office根目录下的文件，不跟随逃逸链接."""
     try:
         target_dir = _get_safe_path(sub_dir)
@@ -597,6 +553,9 @@ def list_office_files(sub_dir: str = "") -> str:
         visible = items[:MAX_DIRECTORY_ENTRIES]
         result = []
         for item in visible:
+            from .. import config as app_config
+            if os.path.normcase(os.path.realpath(os.path.join(target_dir, item))) == os.path.normcase(os.path.realpath(app_config.SKILLS_DIR)):
+                continue
             item_path = _get_safe_path(os.path.join(sub_dir, item))
             item_type = "[DIR]" if os.path.isdir(item_path) else "[FILE]"
             result.append(f"{item_type} {item}")
@@ -610,7 +569,8 @@ def list_office_files(sub_dir: str = "") -> str:
 
 
 @fluxagent_tool
-def read_office_file(filepath: str) -> str:
+@_workspace_bound
+def read_office_file(filepath: str, config: RunnableConfig = None) -> str:
     """从office根目录内的普通文件中读取最多1 MiB的数据."""
     try:
         target_path = _get_safe_path(filepath)
@@ -629,7 +589,8 @@ def read_office_file(filepath: str) -> str:
 
 
 @fluxagent_tool
-def write_office_file(filepath: str, content: str, mode: str = "w") -> str:
+@_workspace_bound
+def write_office_file(filepath: str, content: str, mode: str = "w", config: RunnableConfig = None) -> str:
     """创建、替换或追加一个受限制的 UTF-8 文件在office根目录内."""
     try:
         error = _write_request_error(filepath, content, mode)
@@ -640,11 +601,12 @@ def write_office_file(filepath: str, content: str, mode: str = "w") -> str:
         target_path = _get_safe_path(filepath)
         lock = _path_lock(target_path)  # 获取路径锁，确保同一文件的并发写入安全
         # with clock = lock.acquire(blocking=True)阻塞等待,退出with块自动释放锁
-        with lock:
+        with _path_lock(_workspace().office_dir), lock:
             error = _write_request_error(filepath, content, mode)
             if error:
                 return error
             os.makedirs(os.path.dirname(target_path), exist_ok=True)
+            _workspace().ensure_exists()
             target_path = _get_safe_path(filepath)
             # 写入文件
             if mode == "a":
@@ -745,15 +707,18 @@ def _write_request_error(filepath: str, content: str, mode: str) -> str | None:
 
 
 @fluxagent_tool
-def execute_office_shell(command: str) -> str:
+@_workspace_bound
+def execute_office_shell(command: str, config: RunnableConfig = None) -> str:
     """运行一个允许的 argv 命令，但不使用命令行 shell."""
+    from ..sandbox_runner import SandboxError
     try:
-        with _WORKSPACE_SHELL_LOCK:
+        with _path_lock(_workspace().office_dir):
             plan = validate_office_shell(command)
             if _uses_compound_path(command):
+                _workspace().ensure_exists()
                 returncode, stdout, stderr = _run_compound(plan)
             else:
-                returncode, stdout, stderr = _run_command(plan)
+                returncode, stdout, stderr = _run_command(plan, config=config)
         if returncode != 0:
             return _tool_error("command_failed", f"命令退出码 {returncode}：{(stderr or stdout)[-1000:]}")
         output = (
@@ -773,6 +738,8 @@ def execute_office_shell(command: str) -> str:
         return _tool_error("command_not_found", str(exc))
     except ValueError as exc:
         return _tool_error("invalid_command", str(exc))
+    except SandboxError as exc:
+        return _tool_error(exc.code, str(exc))
     except subprocess.TimeoutExpired:
         return _tool_error("command_timeout", f"命令执行超过 {SHELL_TIMEOUT_SECONDS} 秒，已终止进程树。", retryable=True)
     except OverflowError as exc:
@@ -781,7 +748,8 @@ def execute_office_shell(command: str) -> str:
         return _tool_error("command_error", str(exc), retryable=True)
 
 
-def preflight_tool_call(name: str, args: Mapping[str, Any] | None) -> str | None:
+@_workspace_bound
+def preflight_tool_call(name: str, args: Mapping[str, Any] | None, config: RunnableConfig = None) -> str | None:
     """检查工位工具的参数，失败返回错误 JSON；成功或非工位工具返回 None。
 
     工具登记和本轮授权由上层负责。这里只做 schema、路径和配额检查；不读取
@@ -822,3 +790,27 @@ def preflight_tool_call(name: str, args: Mapping[str, Any] | None) -> str | None
         return _tool_error(code, str(exc))
     except OSError as exc:
         return _tool_error("filesystem_error", str(exc), retryable=True)
+
+
+async def _aexecute_office_shell(command: str, config: RunnableConfig = None) -> str:
+    """Cancellation signals the worker and waits for isolated teardown."""
+    cancel = threading.Event()
+    run_config = dict(config or {})
+    run_config["configurable"] = {
+        **run_config.get("configurable", {}), "sandbox_cancel_event": cancel,
+    }
+    worker = asyncio.create_task(asyncio.to_thread(
+        execute_office_shell.func, command=command, config=run_config,
+    ))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        cancel.set()
+        try:
+            await asyncio.shield(worker)
+        except Exception:
+            pass
+        raise
+
+
+execute_office_shell.coroutine = _aexecute_office_shell

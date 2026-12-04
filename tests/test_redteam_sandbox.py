@@ -1,3 +1,6 @@
+import pytest
+from tests.support.workspace import TOOL_CONFIG, office_context
+
 """红队测试:execute_office_shell 的注入攻击防御(P0-1/P0-3 命令面)。
 
 验证 shlex 结构化命令白名单:封死展开/替换通道、复合命令全段校验、
@@ -65,7 +68,7 @@ class TestSandboxShellRedTeam(unittest.TestCase):
     """execute_office_shell 红队测试:注入拒绝 + 合法边界"""
 
     def _assert_rejected(self, command):
-        result = execute_office_shell.invoke({"command": command})
+        result = execute_office_shell.invoke({"command": command}, config=TOOL_CONFIG)
         self.assertIn(
             "权限拒绝", result,
             f"注入向量未被拒绝: {command!r} -> {result!r}"
@@ -93,7 +96,7 @@ class TestSandboxShellRedTeam(unittest.TestCase):
         """合法边界:office 内日常命令与复合命令不误杀"""
         for command in VALID_CASES:
             with self.subTest(cmd=command):
-                result = execute_office_shell.invoke({"command": command})
+                result = execute_office_shell.invoke({"command": command}, config=TOOL_CONFIG)
                 self.assertNotIn(
                     "权限拒绝", result,
                     f"合法命令被误杀: {command!r} -> {result!r}"
@@ -102,3 +105,9 @@ class TestSandboxShellRedTeam(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+@pytest.fixture(autouse=True)
+def _trusted_test_office(tmp_path):
+    with office_context(tmp_path):
+        yield

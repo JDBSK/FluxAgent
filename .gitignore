@@ -26,6 +26,12 @@ README.open-source-candidate.md
 
 # Personal learning notes; keep them local.
 learning/
+/面试备考笔记/
+
+# Local temporary files and Windows cache artifacts
+/tmp/
+/.codex_patch.tmp
+/%SystemDrive%/
 
 # Public docs directory contains images only; keep Markdown/HTML notes local.
 docs/**

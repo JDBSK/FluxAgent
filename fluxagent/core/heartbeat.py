@@ -16,8 +16,9 @@ import calendar
 from datetime import datetime, timedelta
 
 from .config import TASKS_FILE
+from .bus import QueuedTask
 from .logger import audit_logger
-from .task_storage import write_tasks_atomic
+from .task_storage import scheduled_task_owner, write_tasks_atomic
 from .tools.builtins import tasks_lock
 
 _TASK_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
@@ -71,6 +72,9 @@ async def pacemaker_loop(task_queue: asyncio.Queue, check_interval: int = 10):
 
             for t in tasks:
                 try:
+                    scheduled_task_owner(t)
+                    if not isinstance(t.get("description"), str):
+                        raise ValueError("定时任务 description 必须是字符串。")
                     target_dt = datetime.strptime(t["target_time"], _TASK_TIME_FORMAT)
                     if now >= target_dt:
                         triggered_tasks.append(t)
@@ -119,4 +123,8 @@ async def pacemaker_loop(task_queue: asyncio.Queue, check_interval: int = 10):
                 f"你设定的定时任务已到期，请立即主动提醒用户或执行动作。\n"
                 f"任务内容：{t['description']}"
             )
-            await task_queue.put(system_msg)
+            await task_queue.put(QueuedTask(
+                content=system_msg,
+                owner_session_id=scheduled_task_owner(t),
+                task_id=str(t.get("id") or ""),
+            ))

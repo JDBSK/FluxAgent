@@ -7,7 +7,8 @@
 
 安全立场（面试会问）：MCP 客户端是外部进程，Agent 内的审批闸门管不到它。
 所以这里默认拒绝副作用工具（allow_side_effects=False），要放开必须显式传参。
-沙盒层（路径前缀比对 + cwd 限定）仍然生效，这是最后一道硬约束。
+文件工具按注册表的可信 Session ID 分配工位；脚本工具交给隔离后端，缺失时拒绝。
+第三方 MCP Server 本身是另外的受信宿主服务，不因经过此注册表就获得系统隔离。
 """
 from typing import Any, Optional
 
@@ -103,7 +104,9 @@ class ToolRegistry:
             thread_id=self.thread_id, event="tool_call", tool=name, args=args,
         )
         try:
-            result = self._tools[name].invoke(args)
+            result = self._tools[name].invoke(
+                args, config={"configurable": {"thread_id": self.thread_id}}
+            )
             text = result if isinstance(result, str) else str(result)
             audit_logger.log_event(
                 thread_id=self.thread_id, event="tool_result",

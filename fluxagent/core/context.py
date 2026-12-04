@@ -129,6 +129,18 @@ class AgentState(TypedDict, total=False):
     subagent_results: dict
     pending_action_ids: list[str]
 
+    # --- token 水位压缩状态（compaction.py） ---
+    # key_results 是跨回合关键结果表（摘要合并产物），与 summary 同语义：
+    # 不进 initialize 的回合重置，随 checkpoint 持久化，resume 后仍然生效。
+    key_results: dict[str, dict[str, str]]
+    last_system_prompt_tokens: int  # 上次编译系统提示的估算 token，水位估算基线
+    last_compaction_tokens: int  # 上次压缩后的请求估算，冷却判断用
+    compaction_failures: int  # 本轮摘要解析失败次数（失败不删旧消息）
+    tool_outputs_cleaned_chars: int  # 本轮机械清理节省的字符数
+    context_estimate_tokens: int  # 最近一次完整请求的 token 估算
+    last_usage_total_tokens: int  # 服务端 usage 回填（prompt+completion），审计用
+    last_usage_prompt_tokens: int  # 服务端 prompt 侧 usage，校准请求估算用
+
 
 def make_plan_step(step_id: int, action: str, status: str = STEP_PENDING, note: str = "") -> dict[str, Any]:
     """构造一个计划步骤字典。
